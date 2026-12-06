@@ -78,6 +78,14 @@ type CallMode = 'audio' | 'video' | null
 const STORAGE_SOFT_LIMIT_BYTES = 100 * 1024 * 1024 // 100MB thông báo nâng cấp, vẫn cho dùng tiếp
 const STORAGE_PLAN_URL = '/settings'
 
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+  ],
+}
+
 const getRealName = (data: any) => {
   const raw = data?.nickname || data?.displayName || data?.fullName || data?.name
   if (raw && typeof raw === 'string' && raw.trim()) return raw.trim()
@@ -120,6 +128,7 @@ export function Chats() {
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null)
   const localStreamRef = useRef<MediaStream | null>(null)
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null)
+  const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([])
   const callDocIdRef = useRef<string | null>(null)
   const callUnsubsRef = useRef<Array<() => void>>([])
   const optionsMenuRef = useRef<HTMLDivElement | null>(null)
@@ -139,6 +148,43 @@ export function Chats() {
     if (localVideoRef.current) localVideoRef.current.srcObject = null
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null
+  }
+
+  const flushPendingCandidates = async (pc: RTCPeerConnection) => {
+    if (!pc.remoteDescription || pendingCandidatesRef.current.length === 0) return
+    const queue = [...pendingCandidatesRef.current]
+    pendingCandidatesRef.current = []
+    for (const cand of queue) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand))
+      } catch {
+        // Bỏ qua candidate không tương thích
+      }
+    }
+  }
+
+  const getDeviceMediaStream = async (mode: 'audio' | 'video'): Promise<MediaStream> => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Trình duyệt không hỗ trợ Camera/Micro.')
+    }
+    if (mode === 'video') {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: { facingMode: 'user' },
+        })
+      } catch {
+        // Dự phòng nếu thiết bị chỉ bật được video hoặc chỉ bật được audio
+        return await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: true,
+        })
+      }
+    }
+    return await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: false,
+    })
   }
 
   // Đóng menu 3 chấm khi bấm ra ngoài
@@ -466,7 +512,6 @@ export function Chats() {
     const chatId = getRoomId(currentUser.uid, selectedUser.id)
     const convoRef = doc(db, 'conversations', chatId)
 
-    // Đảm bảo người gửi cũng lưu người nhận vào friends nếu chưa có
     await setDoc(
       doc(db, 'users', currentUser.uid),
       { friends: arrayUnion(selectedUser.id) },
@@ -581,46 +626,56 @@ export function Chats() {
   const attachRemoteStream = (stream: MediaStream, mode: 'audio' | 'video') => {
     if (mode === 'video' && remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = stream
+      remoteVideoRef.current.play().catch(() => {})
     }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = stream
+      remoteAudioRef.current.play().catch(() => {})
     }
   }
 
-  // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling
+  // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling (hỗ trợ mọi thiết bị có camera/micro)
   const startCall = async (mode: 'audio' | 'video') => {
     if (!selectedUser?.id || !currentUser?.uid) return
 
     try {
       cleanupCallListeners()
       stopMediaTracks()
+      pendingCandidatesRef.current = []
+
+      const stream = await getDeviceMediaStream(mode)
+      localStreamRef.current = stream
+
       setCallMode(mode)
       setCallStatus('Đang kết nối thiết bị...')
-      setMicEnabled(true)
-      setCamEnabled(mode === 'video')
+      setMicEnabled(stream.getAudioTracks().length > 0)
+      setCamEnabled(mode === 'video' && stream.getVideoTracks().length > 0)
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: mode === 'video',
-      })
-      localStreamRef.current = stream
-      if (localVideoRef.current && mode === 'video') {
-        localVideoRef.current.srcObject = stream
-      }
+      setTimeout(() => {
+        if (localVideoRef.current && mode === 'video') {
+          localVideoRef.current.srcObject = stream
+          localVideoRef.current.play().catch(() => {})
+        }
+      }, 0)
 
-      const pc = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-      })
+      const pc = new RTCPeerConnection(RTC_CONFIG)
       peerConnectionRef.current = pc
       stream.getTracks().forEach((track) => pc.addTrack(track, stream))
 
       pc.ontrack = (event) => {
-        if (event.streams[0]) attachRemoteStream(event.streams[0], mode)
+        if (event.streams[0]) {
+          attachRemoteStream(event.streams[0], mode)
+          setCallStatus('Đã kết nối')
+        }
       }
 
       const callRoomId = getRoomId(currentUser.uid, selectedUser.id)
       callDocIdRef.current = callRoomId
       const callDocRef = doc(db, 'calls', callRoomId)
+
+      // Xóa candidate cũ của lượt gọi trước
+      const oldCands = await getDocs(collection(callDocRef, 'candidates'))
+      await Promise.all(oldCands.docs.map((d) => deleteDoc(d.ref)))
 
       pc.onicecandidate = async (event) => {
         if (event.candidate) {
@@ -641,6 +696,7 @@ export function Chats() {
         mode,
         status: 'calling',
         offer: { type: offer.type, sdp: offer.sdp },
+        answer: null,
         updatedAt: serverTimestamp(),
       })
 
@@ -651,6 +707,7 @@ export function Chats() {
         if (!data) return
         if (data.answer && !pc.currentRemoteDescription) {
           await pc.setRemoteDescription(new RTCSessionDescription(data.answer))
+          await flushPendingCandidates(pc)
           setCallStatus('Đã kết nối')
         }
         if (data.status === 'rejected' || data.status === 'ended') {
@@ -658,26 +715,41 @@ export function Chats() {
         }
       })
 
-      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), (snap) => {
-        snap.docChanges().forEach(async (change) => {
+      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), async (snap) => {
+        for (const change of snap.docChanges()) {
           if (change.type === 'added') {
             const cData = change.doc.data()
-            if (cData.from !== currentUser.uid && cData.candidate && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
+            if (cData.from !== currentUser.uid && cData.candidate) {
+              if (pc.remoteDescription) {
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
+                } catch {
+                  // Bỏ qua
+                }
+              } else {
+                pendingCandidatesRef.current.push(cData.candidate)
+              }
             }
           }
-        })
+        }
       })
 
       callUnsubsRef.current = [unsubDoc, unsubCand]
-    } catch (err) {
+    } catch (err: any) {
       console.error('Lỗi khởi tạo cuộc gọi:', err)
-      setCallStatus('Không thể truy cập Micro/Camera')
-      setTimeout(() => endCall(false), 1500)
+      cleanupCallListeners()
+      stopMediaTracks()
+      setCallMode(null)
+      setCallStatus('')
+      alert(
+        err?.name === 'NotAllowedError'
+          ? 'Thiết bị chưa cấp quyền Camera/Micro. Hãy cho phép quyền trong cài đặt trình duyệt rồi thử lại.'
+          : 'Không thể truy cập Camera/Micro trên thiết bị này.'
+      )
     }
   }
 
-  // Phía nhận nghe máy ngay trong khung chat
+  // Phía nhận nghe máy ngay trong khung chat (hỗ trợ iPad, iPhone, Android, Laptop)
   const acceptIncomingCall = async () => {
     if (!incomingCall || !currentUser?.uid) return
 
@@ -698,28 +770,32 @@ export function Chats() {
     try {
       cleanupCallListeners()
       stopMediaTracks()
+      pendingCandidatesRef.current = []
+
+      const stream = await getDeviceMediaStream(activeCall.mode)
+      localStreamRef.current = stream
+
       setCallMode(activeCall.mode)
       setCallStatus('Đang kết nối...')
-      setMicEnabled(true)
-      setCamEnabled(activeCall.mode === 'video')
+      setMicEnabled(stream.getAudioTracks().length > 0)
+      setCamEnabled(activeCall.mode === 'video' && stream.getVideoTracks().length > 0)
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: activeCall.mode === 'video',
-      })
-      localStreamRef.current = stream
-      if (localVideoRef.current && activeCall.mode === 'video') {
-        localVideoRef.current.srcObject = stream
-      }
+      setTimeout(() => {
+        if (localVideoRef.current && activeCall.mode === 'video') {
+          localVideoRef.current.srcObject = stream
+          localVideoRef.current.play().catch(() => {})
+        }
+      }, 0)
 
-      const pc = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-      })
+      const pc = new RTCPeerConnection(RTC_CONFIG)
       peerConnectionRef.current = pc
       stream.getTracks().forEach((track) => pc.addTrack(track, stream))
 
       pc.ontrack = (event) => {
-        if (event.streams[0]) attachRemoteStream(event.streams[0], activeCall.mode)
+        if (event.streams[0]) {
+          attachRemoteStream(event.streams[0], activeCall.mode)
+          setCallStatus('Đã kết nối')
+        }
       }
 
       callDocIdRef.current = activeCall.roomId
@@ -737,6 +813,7 @@ export function Chats() {
       await pc.setRemoteDescription(new RTCSessionDescription(activeCall.offer))
       const answer = await pc.createAnswer()
       await pc.setLocalDescription(answer)
+      await flushPendingCandidates(pc)
 
       await updateDoc(callDocRef, {
         status: 'connected',
@@ -753,21 +830,37 @@ export function Chats() {
         }
       })
 
-      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), (snap) => {
-        snap.docChanges().forEach(async (change) => {
+      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), async (snap) => {
+        for (const change of snap.docChanges()) {
           if (change.type === 'added') {
             const cData = change.doc.data()
             if (cData.from !== currentUser.uid && cData.candidate) {
-              await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
+              if (pc.remoteDescription) {
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
+                } catch {
+                  // Bỏ qua
+                }
+              } else {
+                pendingCandidatesRef.current.push(cData.candidate)
+              }
             }
           }
-        })
+        }
       })
 
       callUnsubsRef.current = [unsubDoc, unsubCand]
-    } catch (err) {
+    } catch (err: any) {
       console.error('Lỗi nhận cuộc gọi:', err)
-      endCall(true)
+      cleanupCallListeners()
+      stopMediaTracks()
+      setCallMode(null)
+      setCallStatus('')
+      alert(
+        err?.name === 'NotAllowedError'
+          ? 'Thiết bị chưa cấp quyền Camera/Micro để nghe máy. Vui lòng bật quyền Camera/Micro cho trình duyệt.'
+          : 'Không thể mở Camera/Micro trên thiết bị nhận.'
+      )
     }
   }
 
@@ -788,6 +881,7 @@ export function Chats() {
   const endCall = async (updateFirestore = true) => {
     cleanupCallListeners()
     stopMediaTracks()
+    pendingCandidatesRef.current = []
     if (peerConnectionRef.current) {
       peerConnectionRef.current.close()
       peerConnectionRef.current = null
@@ -912,7 +1006,7 @@ export function Chats() {
               <label
                 className={cn(
                   'focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden',
-                  'flex h-10 w-full items-center space-x-0 rounded-md border border-border ps-2'
+                  'flex h-10 w-full items-center space-x-0 rounded-md border border-border ps-2 pe-1'
                 )}
               >
                 <SearchIcon size={15} className='me-2 stroke-slate-500' />
@@ -924,6 +1018,17 @@ export function Chats() {
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
+                {search && (
+                  <button
+                    type='button'
+                    onClick={() => setSearch('')}
+                    className='rounded p-1 text-muted-foreground hover:text-foreground'
+                    title='Xóa từ khóa tìm kiếm'
+                    aria-label='Xóa từ khóa tìm kiếm'
+                  >
+                    <X size={14} />
+                  </button>
+                )}
               </label>
             </div>
 
@@ -1111,7 +1216,11 @@ export function Chats() {
                     </span>
                   </div>
                   <div className='flex items-center gap-2'>
-                    <Button size='sm' onClick={acceptIncomingCall} className='bg-emerald-600 hover:bg-emerald-700 text-white'>
+                    <Button
+                      size='sm'
+                      onClick={acceptIncomingCall}
+                      className='bg-emerald-600 hover:bg-emerald-700 text-white'
+                    >
                       Nghe máy
                     </Button>
                     <Button size='sm' variant='destructive' onClick={rejectIncomingCall}>
