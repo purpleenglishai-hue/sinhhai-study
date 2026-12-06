@@ -49,7 +49,12 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
   const currentUser = auth.currentUser
 
   useEffect(() => {
-    if (!open || !currentUser?.uid) return
+    if (!open) {
+      setSelectedUser(null)
+      setSearchQuery('')
+      return
+    }
+    if (!currentUser?.uid) return
 
     const syncAndFetchUsers = async () => {
       try {
@@ -90,22 +95,33 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
         }
 
         const querySnapshot = await getDocs(collection(db, 'users'))
-        const list = querySnapshot.docs
-          .map((docSnap) => {
-            const rawData = docSnap.data() as any
-            const uid = rawData.uid || docSnap.id
-            const realName = getRealUserName(rawData)
-            const realAvatar = getRealUserAvatar(rawData)
-            return {
-              ...rawData,
-              id: uid,
-              uid,
-              fullName: realName,
-              username: rawData.username || realName,
-              profile: realAvatar,
-            }
+        const seenUids = new Set<string>()
+        const list: any[] = []
+
+        querySnapshot.docs.forEach((docSnap) => {
+          const rawData = docSnap.data() as any
+          const uid = String(rawData.uid || docSnap.id || '').trim()
+          if (!uid || uid === currentUser.uid || seenUids.has(uid)) return
+
+          // Bỏ qua các bản ghi trống tên lẫn email/username
+          const hasIdentity = Boolean(
+            rawData.nickname || rawData.displayName || rawData.fullName || rawData.name || rawData.email
+          )
+          if (!hasIdentity) return
+
+          seenUids.add(uid)
+          const realName = getRealUserName(rawData)
+          const realAvatar = getRealUserAvatar(rawData)
+
+          list.push({
+            ...rawData,
+            id: uid,
+            uid,
+            fullName: realName,
+            username: rawData.username || realName,
+            profile: realAvatar,
           })
-          .filter((u: any) => u.id && u.id !== currentUser.uid)
+        })
 
         setAllUsers(list)
       } catch (error) {
@@ -139,7 +155,7 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
 
     setSubmitting(true)
     try {
-      const targetUid: string = selectedUser.uid || selectedUser.id
+      const targetUid: string = String(selectedUser.uid || selectedUser.id)
       const targetName = getRealUserName(selectedUser)
       const targetAvatar = getRealUserAvatar(selectedUser)
       const myName = getRealUserName(currentUser)
@@ -155,7 +171,7 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
         { merge: true }
       )
 
-      // 2. Dùng ID phòng cố định theo cặp UID để hai chiều nhắn tin/gọi khớp nhau
+      // 2. Dùng ID phòng cố định theo cặp UID để hai chiều nhắn tin/gọi khớp nhau trên mọi thiết bị
       const chatId = [currentUser.uid, targetUid].sort().join('_')
       const convoRef = doc(db, 'conversations', chatId)
       const convoSnap = await getDoc(convoRef)
@@ -236,12 +252,26 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
           </div>
 
           <div className='flex flex-col gap-2'>
-            <Input
-              placeholder='Search people by name...'
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className='text-foreground'
-            />
+            <div className='relative flex items-center'>
+              <Input
+                placeholder='Search people by name...'
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className='pe-8 text-foreground'
+              />
+              {searchQuery && (
+                <button
+                  type='button'
+                  onClick={() => setSearchQuery('')}
+                  className='absolute right-2 rounded p-1 text-muted-foreground hover:text-foreground'
+                  title='Xóa từ khóa tìm kiếm'
+                  aria-label='Xóa từ khóa tìm kiếm'
+                >
+                  <X className='h-4 w-4' />
+                </button>
+              )}
+            </div>
+
             <div className='max-h-60 overflow-y-auto space-y-1 rounded-lg border p-2'>
               {filteredUsers.length > 0 ? (
                 filteredUsers.map((user) => {
