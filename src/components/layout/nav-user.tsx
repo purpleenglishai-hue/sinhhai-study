@@ -5,13 +5,16 @@ import {
   Bell,
   ChevronsUpDown,
   CreditCard,
+  LogIn,
   LogOut,
   Sparkles,
+  UserPlus,
 } from 'lucide-react'
 import { auth } from '@/firebase'
-import { onAuthStateChanged } from 'firebase/auth'
+import { onAuthStateChanged, type User } from 'firebase/auth'
 import useDialogState from '@/hooks/use-dialog-state'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,8 +36,10 @@ export function NavUser() {
   const { isMobile } = useSidebar()
   const [open, setOpen] = useDialogState()
 
-  // State lưu trữ thông tin thực tế từ Firebase Auth
-  const [currentUser, setCurrentUser] = useState<any>(null)
+  // undefined = đang kiểm tra phiên, null = chưa đăng nhập, User = đã đăng nhập
+  const [currentUser, setCurrentUser] = useState<User | null | undefined>(
+    undefined
+  )
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -43,11 +48,51 @@ export function NavUser() {
     return () => unsubscribe()
   }, [])
 
-  // Xử lý dữ liệu hiển thị thực tế từ tài khoản đăng nhập
+  // Đang kiểm tra trạng thái auth ban đầu
+  if (currentUser === undefined) {
+    return (
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <div className='h-12 w-full animate-pulse rounded-lg bg-sidebar-accent/40' />
+        </SidebarMenuItem>
+      </SidebarMenu>
+    )
+  }
+
+  // Chưa đăng nhập: hiển thị nút Đăng nhập / Đăng ký, không dùng tài khoản giả lập
+  if (!currentUser) {
+    return (
+      <SidebarMenu>
+        <SidebarMenuItem className='flex flex-col gap-1.5 px-1 py-1'>
+          <Button asChild size='sm' className='w-full justify-start gap-2'>
+            <Link to='/sign-in'>
+              <LogIn className='size-4 shrink-0' />
+              <span className='truncate'>Đăng nhập</span>
+            </Link>
+          </Button>
+          <Button
+            asChild
+            variant='outline'
+            size='sm'
+            className='w-full justify-start gap-2'
+          >
+            <Link to='/sign-up'>
+              <UserPlus className='size-4 shrink-0' />
+              <span className='truncate'>Đăng ký</span>
+            </Link>
+          </Button>
+        </SidebarMenuItem>
+      </SidebarMenu>
+    )
+  }
+
   const userData = {
-    name: currentUser?.displayName || currentUser?.email?.split('@')[0] || 'SinhHAI User',
-    email: currentUser?.email || 'user@sinhhai.study',
-    avatar: currentUser?.photoURL || '/avatars/avatar.png',
+    name:
+      currentUser.displayName ||
+      currentUser.email?.split('@')[0] ||
+      'Tài khoản sinhHAI',
+    email: currentUser.email || '',
+    avatar: currentUser.photoURL || '/avatars/avatar.png',
   }
 
   return (
@@ -60,15 +105,19 @@ export function NavUser() {
                 size='lg'
                 className='data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground'
               >
-                <Avatar className='h-8 w-8 rounded-lg'>
+                <Avatar className='h-8 w-8 shrink-0 rounded-lg'>
                   <AvatarImage src={userData.avatar} alt={userData.name} />
-                  <AvatarFallback className='rounded-lg'>SH</AvatarFallback>
+                  <AvatarFallback className='rounded-lg'>
+                    {userData.name.slice(0, 2).toUpperCase()}
+                  </AvatarFallback>
                 </Avatar>
-                <div className='grid flex-1 text-start text-sm leading-tight'>
+                <div className='grid min-w-0 flex-1 text-start text-sm leading-tight'>
                   <span className='truncate font-semibold'>{userData.name}</span>
-                  <span className='truncate text-xs'>{userData.email}</span>
+                  <span className='truncate text-xs text-muted-foreground'>
+                    {userData.email}
+                  </span>
                 </div>
-                <ChevronsUpDown className='ms-auto size-4' />
+                <ChevronsUpDown className='ms-auto size-4 shrink-0' />
               </SidebarMenuButton>
             </DropdownMenuTrigger>
             <DropdownMenuContent
@@ -79,13 +128,19 @@ export function NavUser() {
             >
               <DropdownMenuLabel className='p-0 font-normal'>
                 <div className='flex items-center gap-2 px-1 py-1.5 text-start text-sm'>
-                  <Avatar className='h-8 w-8 rounded-lg'>
+                  <Avatar className='h-8 w-8 shrink-0 rounded-lg'>
                     <AvatarImage src={userData.avatar} alt={userData.name} />
-                    <AvatarFallback className='rounded-lg'>SH</AvatarFallback>
+                    <AvatarFallback className='rounded-lg'>
+                      {userData.name.slice(0, 2).toUpperCase()}
+                    </AvatarFallback>
                   </Avatar>
-                  <div className='grid flex-1 text-start text-sm leading-tight'>
-                    <span className='truncate font-semibold'>{userData.name}</span>
-                    <span className='truncate text-xs'>{userData.email}</span>
+                  <div className='grid min-w-0 flex-1 text-start text-sm leading-tight'>
+                    <span className='truncate font-semibold'>
+                      {userData.name}
+                    </span>
+                    <span className='truncate text-xs text-muted-foreground'>
+                      {userData.email}
+                    </span>
                   </div>
                 </div>
               </DropdownMenuLabel>
