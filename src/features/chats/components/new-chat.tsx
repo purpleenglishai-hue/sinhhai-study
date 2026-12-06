@@ -12,9 +12,16 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
-// Import Firebase
 import { db, auth } from '@/firebase'
-import { collection, getDocs, addDoc, serverTimestamp, query, where, doc, getDoc, setDoc } from 'firebase/firestore'
+import {
+  collection,
+  getDocs,
+  serverTimestamp,
+  doc,
+  getDoc,
+  setDoc,
+  arrayUnion,
+} from 'firebase/firestore'
 
 type NewChatProps = {
   users?: any[]
@@ -23,46 +30,101 @@ type NewChatProps = {
   onSelectNewChat?: (chatData: any) => void
 }
 
+const getRealUserName = (u: any) => {
+  const raw = u?.nickname || u?.displayName || u?.fullName || u?.name
+  if (raw && typeof raw === 'string' && raw.trim()) return raw.trim()
+  if (u?.email && typeof u.email === 'string') return u.email.split('@')[0]
+  return 'Thành viên'
+}
+
+const getRealUserAvatar = (u: any) => {
+  return u?.photoURL || u?.profile || u?.avatar || u?.logo || ''
+}
+
 export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
   const [allUsers, setAllUsers] = useState<any[]>([])
   const [selectedUser, setSelectedUser] = useState<any | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
+  const [submitting, setSubmitting] = useState(false)
   const currentUser = auth.currentUser
 
   useEffect(() => {
-    if (!open || !currentUser) return
+    if (!open || !currentUser?.uid) return
 
     const syncAndFetchUsers = async () => {
       try {
+        const myName = getRealUserName(currentUser)
+        const myAvatar = getRealUserAvatar(currentUser)
+
         const userRef = doc(db, 'users', currentUser.uid)
         const userSnap = await getDoc(userRef)
+
         if (!userSnap.exists()) {
-          await setDoc(userRef, {
-            uid: currentUser.uid,
-            email: currentUser.email,
-            fullName: currentUser.displayName || currentUser.email?.split('@')[0],
-            profile: currentUser.photoURL || 'https://randomuser.me/api/portraits/lego/1.jpg',
-            createdAt: serverTimestamp()
-          })
+          await setDoc(
+            userRef,
+            {
+              uid: currentUser.uid,
+              email: currentUser.email || '',
+              displayName: myName,
+              fullName: myName,
+              photoURL: myAvatar,
+              profile: myAvatar,
+              createdAt: serverTimestamp(),
+            },
+            { merge: true }
+          )
+        } else {
+          const existing = userSnap.data() as any
+          const patch: Record<string, any> = {}
+          if (!existing.photoURL && !existing.profile && myAvatar) {
+            patch.photoURL = myAvatar
+            patch.profile = myAvatar
+          }
+          if (!existing.fullName && !existing.displayName && myName) {
+            patch.fullName = myName
+            patch.displayName = myName
+          }
+          if (Object.keys(patch).length > 0) {
+            await setDoc(userRef, patch, { merge: true })
+          }
         }
 
         const querySnapshot = await getDocs(collection(db, 'users'))
         const list = querySnapshot.docs
-          .map(docSnap => ({ id: docSnap.id, ...docSnap.data() }))
-          .filter((u: any) => u.id !== currentUser.uid)
+          .map((docSnap) => {
+            const rawData = docSnap.data() as any
+            const uid = rawData.uid || docSnap.id
+            const realName = getRealUserName(rawData)
+            const realAvatar = getRealUserAvatar(rawData)
+            return {
+              ...rawData,
+              id: uid,
+              uid,
+              fullName: realName,
+              username: rawData.username || realName,
+              profile: realAvatar,
+            }
+          })
+          .filter((u: any) => u.id && u.id !== currentUser.uid)
+
         setAllUsers(list)
       } catch (error) {
-        console.error("Lỗi tải users:", error)
+        console.error('Lỗi tải danh sách người dùng:', error)
       }
     }
 
     syncAndFetchUsers()
   }, [open, currentUser])
 
-  const filteredUsers = allUsers.filter(user => 
-    user.fullName?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    user.email?.toLowerCase().includes(searchQuery.toLowerCase())
-  )
+  const filteredUsers = allUsers.filter((user) => {
+    const qLower = searchQuery.trim().toLowerCase()
+    if (!qLower) return true
+    return (
+      user.fullName?.toLowerCase().includes(qLower) ||
+      user.username?.toLowerCase().includes(qLower) ||
+      user.email?.toLowerCase().includes(qLower)
+    )
+  })
 
   const handleOpenChange = (newOpen: boolean) => {
     onOpenChange(newOpen)
@@ -73,49 +135,80 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
   }
 
   const handleStartChat = async () => {
-    if (!selectedUser || !currentUser) return
+    if (!selectedUser || !currentUser?.uid || submitting) return
 
+    setSubmitting(true)
     try {
-      const chatsRef = collection(db, 'conversations')
-      const q = query(chatsRef, where('participants', 'array-contains', currentUser.uid))
-      const querySnapshot = await getDocs(q)
-      
-      let chatId: string = ''
-      querySnapshot.forEach(docSnap => {
-        const data = docSnap.data()
-        if (data.participants && data.participants.includes(selectedUser.id)) {
-          chatId = docSnap.id as string
-        }
-      })
+      const targetUid: string = selectedUser.uid || selectedUser.id
+      const targetName = getRealUserName(selectedUser)
+      const targetAvatar = getRealUserAvatar(selectedUser)
+      const myName = getRealUserName(currentUser)
+      const myAvatar = getRealUserAvatar(currentUser)
 
-      if (!chatId) {
-        const newDocRef = await addDoc(chatsRef, {
-          participants: [currentUser.uid, selectedUser.id],
-          fullName: selectedUser.fullName || selectedUser.email,
-          username: selectedUser.email?.split('@')[0] || 'user',
-          profile: selectedUser.profile || 'https://randomuser.me/api/portraits/lego/1.jpg',
-          title: 'Thành viên hệ thống',
-          updatedAt: serverTimestamp(),
-          messages: []
-        })
-        chatId = newDocRef.id
+      // 1. Lưu targetUid vào danh sách bạn bè/đã thêm của người dùng hiện tại
+      await setDoc(
+        doc(db, 'users', currentUser.uid),
+        {
+          friends: arrayUnion(targetUid),
+          addedUsers: arrayUnion(targetUid),
+        },
+        { merge: true }
+      )
+
+      // 2. Dùng ID phòng cố định theo cặp UID để hai chiều nhắn tin/gọi khớp nhau
+      const chatId = [currentUser.uid, targetUid].sort().join('_')
+      const convoRef = doc(db, 'conversations', chatId)
+      const convoSnap = await getDoc(convoRef)
+
+      if (!convoSnap.exists()) {
+        await setDoc(
+          convoRef,
+          {
+            participants: [currentUser.uid, targetUid],
+            participantProfiles: {
+              [currentUser.uid]: { name: myName, avatar: myAvatar },
+              [targetUid]: { name: targetName, avatar: targetAvatar },
+            },
+            otherName: targetName,
+            otherAvatar: targetAvatar,
+            fullName: targetName,
+            profile: targetAvatar,
+            title: 'Trực tuyến',
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        )
+      } else {
+        await setDoc(
+          convoRef,
+          {
+            participants: [currentUser.uid, targetUid],
+            [`participantProfiles.${currentUser.uid}`]: { name: myName, avatar: myAvatar },
+            [`participantProfiles.${targetUid}`]: { name: targetName, avatar: targetAvatar },
+          },
+          { merge: true }
+        )
       }
 
       onOpenChange(false)
-      if (onSelectNewChat && chatId) {
+      if (onSelectNewChat) {
         onSelectNewChat({
-          id: chatId,
-          fullName: selectedUser.fullName || selectedUser.email,
-          username: selectedUser.email?.split('@')[0] || 'user',
-          profile: selectedUser.profile || 'https://randomuser.me/api/portraits/lego/1.jpg',
-          title: 'Thành viên hệ thống',
-          messages: []
+          id: targetUid,
+          uid: targetUid,
+          fullName: targetName,
+          username: selectedUser.username || targetName,
+          profile: targetAvatar,
+          title: 'Trực tuyến',
+          messages: [],
         })
       }
 
       setSelectedUser(null)
+      setSearchQuery('')
     } catch (error) {
-      console.error("Lỗi tạo phòng chat:", error)
+      console.error('Lỗi thêm người dùng và mở phòng chat:', error)
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -130,8 +223,12 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
             <span className='text-sm text-muted-foreground'>To:</span>
             {selectedUser && (
               <Badge variant={'default' as any} className='flex items-center gap-1'>
-                {selectedUser.fullName || selectedUser.email}
-                <button type="button" onClick={() => setSelectedUser(null)}>
+                {getRealUserName(selectedUser)}
+                <button
+                  type='button'
+                  onClick={() => setSelectedUser(null)}
+                  aria-label='Bỏ chọn người dùng'
+                >
                   <X className='h-3 w-3 text-muted-foreground hover:text-foreground' />
                 </button>
               </Badge>
@@ -140,43 +237,41 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
 
           <div className='flex flex-col gap-2'>
             <Input
-              placeholder='Search people by name or email...'
+              placeholder='Search people by name...'
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className='text-foreground'
             />
             <div className='max-h-60 overflow-y-auto space-y-1 rounded-lg border p-2'>
               {filteredUsers.length > 0 ? (
-                filteredUsers.map((user) => (
-                  <div
-                    key={user.id}
-                    onClick={() => setSelectedUser(user)}
-                    className={`flex items-center justify-between gap-2 p-2 rounded-md cursor-pointer transition-colors ${
-                      selectedUser?.id === user.id ? 'bg-accent text-accent-foreground' : 'hover:bg-muted'
-                    }`}
-                  >
-                    <div className='flex items-center gap-2'>
-                      <Avatar className='h-8 w-8'>
-                        <AvatarImage src={user.profile} />
-                        <AvatarFallback>{getDisplayNameInitials(user.fullName || user.email)}</AvatarFallback>
-                      </Avatar>
-                      <div className='flex flex-col'>
-                        <span className='text-sm font-medium'>
-                          {user.fullName || user.email}
-                        </span>
-                        <span className='text-xs text-muted-foreground'>
-                          {user.email}
-                        </span>
-                      </div>
-                    </div>
+                filteredUsers.map((user) => {
+                  const displayName = getRealUserName(user)
+                  const avatarSrc = getRealUserAvatar(user)
 
-                    {selectedUser?.id === user.id && (
-                      <Check className='h-4 w-4' />
-                    )}
-                  </div>
-                ))
+                  return (
+                    <div
+                      key={user.id}
+                      onClick={() => setSelectedUser(user)}
+                      className={`flex items-center justify-between gap-2 p-2 rounded-md cursor-pointer transition-colors ${
+                        selectedUser?.id === user.id
+                          ? 'bg-accent text-accent-foreground'
+                          : 'hover:bg-muted'
+                      }`}
+                    >
+                      <div className='flex items-center gap-2.5 min-w-0'>
+                        <Avatar className='h-8 w-8 shrink-0'>
+                          <AvatarImage src={avatarSrc} alt={displayName} />
+                          <AvatarFallback>{getDisplayNameInitials(displayName)}</AvatarFallback>
+                        </Avatar>
+                        <span className='truncate text-sm font-medium'>{displayName}</span>
+                      </div>
+
+                      {selectedUser?.id === user.id && <Check className='h-4 w-4 shrink-0' />}
+                    </div>
+                  )
+                })
               ) : (
-                <p className='text-center text-sm text-muted-foreground py-4'>No people found.</p>
+                <p className='py-4 text-center text-sm text-muted-foreground'>No people found.</p>
               )}
             </div>
           </div>
@@ -184,9 +279,9 @@ export function NewChat({ open, onOpenChange, onSelectNewChat }: NewChatProps) {
           <Button
             variant={'default'}
             onClick={handleStartChat}
-            disabled={!selectedUser}
+            disabled={!selectedUser || submitting}
           >
-            Chat
+            {submitting ? 'Adding...' : 'Chat'}
           </Button>
         </div>
       </DialogContent>
