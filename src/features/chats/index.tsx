@@ -16,8 +16,6 @@ import {
   Trash2,
   UserCheck,
   ShieldAlert,
-  PhoneOff,
-  UserPlus,
 } from 'lucide-react'
 import { cn, getDisplayNameInitials } from '@/lib/utils'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -32,23 +30,39 @@ import { Search } from '@/components/search'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { NewChat } from './components/new-chat'
 import { type ChatUser, type Convo } from './data/chat-types'
-
-// Import Firebase thực tế (đã loại bỏ deleteDoc thừa)
 import { db, auth, storage } from '@/firebase'
-import {  
-  collection,  
-  query,  
-  orderBy,  
-  onSnapshot,  
-  addDoc,  
-  serverTimestamp,  
-  doc,  
+import {
+  collection,
+  query,
+  orderBy,
+  onSnapshot,
+  addDoc,
+  serverTimestamp,
+  doc,
   setDoc,
   getDoc,
   updateDoc,
-  getDocs
+  deleteDoc,
+  getDocs,
 } from 'firebase/firestore'
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage'
+
+const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5MB
+
+// Rút gọn nickname/tên hiển thị, tránh lấy nguyên địa chỉ email dài
+function resolveShortName(raw?: string, fallback = 'Thành viên'): string {
+  if (!raw) return fallback
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  if (trimmed.includes('@')) {
+    return trimmed.split('@')[0]
+  }
+  return trimmed
+}
+
+function getChatRoomId(uidA: string, uidB: string): string {
+  return [uidA, uidB].sort().join('_')
+}
 
 export function Chats() {
   const [search, setSearch] = useState('')
@@ -56,11 +70,9 @@ export function Chats() {
   const [mobileSelectedUser, setMobileSelectedUser] = useState<ChatUser | null>(null)
   const [createConversationDialogOpened, setCreateConversationDialog] = useState(false)
   const [showOptionsMenu, setShowOptionsMenu] = useState(false)
-  
-  // Trạng thái quản lý cuộc gọi trực tiếp trong khung chat
-  const [activeCallType, setActiveCallType] = useState<'video' | 'audio' | null>(null)
-  
-  const [conversations, setConversations] = useState<ChatUser[]>([])
+
+  const [friends, setFriends] = useState<ChatUser[]>([])
+  const [unreadMap, setUnreadMap] = useState<Record<string, boolean>>({})
   const [realtimeMessages, setRealtimeMessages] = useState<Convo[]>([])
   const [inputMessage, setInputMessage] = useState('')
   const [currentUser, setCurrentUser] = useState<any>(auth.currentUser)
@@ -69,243 +81,286 @@ export function Chats() {
   const docInputRef = useRef<HTMLInputElement>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }
-
   useEffect(() => {
-    scrollToBottom()
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [realtimeMessages])
 
   useEffect(() => {
     const unsubscribeAuth = auth.onAuthStateChanged((user) => {
       setCurrentUser(user)
       if (!user) {
-        setConversations([])
+        setFriends([])
+        setSelectedUser(null)
+        setMobileSelectedUser(null)
       }
     })
     return () => unsubscribeAuth()
   }, [])
 
-  // Lấy danh sách user từ Firestore (loại trừ chính user đang đăng nhập)
+  // Chỉ lấy những user đã có kết nối / hội thoại với currentUser (không quét toàn bộ auth/users chưa add)
   useEffect(() => {
-    if (!currentUser) {
-      setConversations([])
+    if (!currentUser?.uid) {
+      setFriends([])
       return
     }
 
-    const fetchRealUsers = async () => {
-      try {
-        const usersSnapshot = await getDocs(collection(db, 'users'))
-        const realUsers: ChatUser[] = []
+    const q = query(collection(db, 'conversations'), orderBy('updatedAt', 'desc'))
 
-        usersSnapshot.forEach((docSnap) => {
-          const data = docSnap.data() as any
-          if (docSnap.id !== currentUser.uid) {
-            let displayName = data.fullName || data.name || (data.email ? data.email.split('@')[0] : 'Thành viên')
-            let avatarUrl = data.profile || data.photoURL || data.avatar || ''
-            let userTitle = 'Thành viên trực tuyến'
+    const unsubscribe = onSnapshot(q, async (snapshot) => {
+      const list: ChatUser[] = []
+      const nextUnread: Record<string, boolean> = {}
 
-            if (data.email === 'purpleenglishai@gmail.com') {
-              displayName = 'englishai purple'
-              userTitle = 'Hệ thống hỗ trợ chính thức'
-            }
+      for (const docSnap of snapshot.docs) {
+        const data = docSnap.data() as any
+        const participants: string[] = Array.isArray(data.participants) ? data.participants : []
 
-            realUsers.push({
-              id: docSnap.id,
-              fullName: displayName,
-              username: data.username || displayName,
-              title: userTitle,
-              profile: avatarUrl,
-              messages: []
-            })
+        // Chỉ giữ phòng có currentUser tham gia hoặc do currentUser tạo
+        const isMember =
+          participants.includes(currentUser.uid) ||
+          data.createdBy === currentUser.uid ||
+          docSnap.id.includes(currentUser.uid)
+
+        if (!isMember) continue
+
+        const otherId =
+          participants.find((id) => id !== currentUser.uid) ||
+          data.targetUserId ||
+          docSnap.id.replace(`${currentUser.uid}_`, '').replace(`_${currentUser.uid}`, '')
+
+        if (!otherId || otherId === currentUser.uid) continue
+
+        // Lấy nickname và avatar của người đối diện nếu có document trong users/{otherId}
+        let nickname = resolveShortName(data.fullName || data.nickname || data.name, 'Bạn bè')
+        let avatarUrl = data.profile || data.photoURL || data.avatar || ''
+
+        try {
+          const otherProfileSnap = await getDoc(doc(db, 'users', otherId))
+          if (otherProfileSnap.exists()) {
+            const uData = otherProfileSnap.data() as any
+            nickname = resolveShortName(
+              uData.nickname || uData.displayName || uData.fullName || uData.name,
+              nickname
+            )
+            avatarUrl = uData.photoURL || uData.profile || uData.avatar || avatarUrl
           }
-        })
-
-        if (realUsers.length === 0) {
-          realUsers.push({
-            id: 'purple_english_real',
-            fullName: 'englishai purple',
-            username: 'purpleenglishai',
-            title: 'Hệ thống hỗ trợ chính thức',
-            profile: '',
-            messages: []
-          })
+        } catch {
+          // Giữ thông tin từ conversation nếu bị giới hạn đọc profile
         }
 
-        setConversations(realUsers)
-      } catch (error) {
-        console.error("Lỗi tải danh sách user thật:", error)
+        const lastSenderId = data.lastSenderId || ''
+        const lastUpdated = data.updatedAt?.toMillis ? data.updatedAt.toMillis() : 0
+        const seenAt = data.seenBy?.[currentUser.uid]?.toMillis
+          ? data.seenBy[currentUser.uid].toMillis()
+          : 0
+
+        if (lastSenderId && lastSenderId !== currentUser.uid && lastUpdated > seenAt && selectedUser?.id !== otherId) {
+          nextUnread[otherId] = true
+        }
+
+        list.push({
+          id: otherId,
+          fullName: nickname,
+          username: nickname.toLowerCase().replace(/\s+/g, '_'),
+          title: data.lastMessage || 'Đang hoạt động',
+          profile: avatarUrl,
+          messages: [],
+        })
       }
-    }
 
-    fetchRealUsers()
-  }, [currentUser])
+      setFriends(list)
+      setUnreadMap(nextUnread)
+    })
 
-  // Thêm nhanh một user liên lạc tùy chỉnh vào danh sách
-  const handleAddCustomUser = async () => {
-    const nameInput = prompt("Nhập tên hiển thị của thành viên muốn thêm vào danh sách:");
-    if (!nameInput || !nameInput.trim()) return;
+    return () => unsubscribe()
+  }, [currentUser?.uid, selectedUser?.id])
 
-    const newUserId = `custom_user_${Date.now()}`;
-    const newUserObj: ChatUser = {
-      id: newUserId,
-      fullName: nameInput.trim(),
-      username: nameInput.toLowerCase().replace(/\s+/g, '_'),
-      title: 'Thành viên liên kết mới',
-      profile: '',
-      messages: []
-    };
+  // Đánh dấu đã đọc tin nhắn khi mở khung chat của người đó
+  const handleSelectFriend = async (friend: ChatUser) => {
+    setSelectedUser(friend)
+    setMobileSelectedUser(friend)
+    setShowOptionsMenu(false)
 
-    setConversations(prev => [newUserObj, ...prev]);
-    alert(`Đã thêm thành công "${nameInput}" vào danh sách trò chuyện!`);
-  }
+    if (!currentUser?.uid) return
+    setUnreadMap((prev) => ({ ...prev, [friend.id]: false }))
 
-  // Xóa user khỏi danh sách hiển thị
-  const handleDeleteUserFromList = (userId: string, event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (!confirm("Bạn có chắc chắn muốn xóa thành viên này khỏi danh sách trò chuyện không?")) return;
-
-    setConversations(prev => prev.filter(u => u.id !== userId));
-    if (selectedUser?.id === userId) {
-      setSelectedUser(null);
-      setMobileSelectedUser(null);
-      setRealtimeMessages([]);
+    const roomId = getChatRoomId(currentUser.uid, friend.id)
+    const convoRef = doc(db, 'conversations', roomId)
+    try {
+      const snap = await getDoc(convoRef)
+      if (snap.exists()) {
+        await updateDoc(convoRef, {
+          [`seenBy.${currentUser.uid}`]: serverTimestamp(),
+        })
+      }
+    } catch {
+      // Bỏ qua nếu chưa có phòng
     }
   }
 
-  // Lấy tin nhắn real-time giữa 2 user
+  // Lắng nghe tin nhắn real-time theo phòng chat chung
   useEffect(() => {
-    if (!selectedUser?.id || !currentUser) return
+    if (!selectedUser?.id || !currentUser?.uid) {
+      setRealtimeMessages([])
+      return
+    }
 
-    const chatId = [currentUser.uid, selectedUser.id].sort().join('_')
-
+    const roomId = getChatRoomId(currentUser.uid, selectedUser.id)
     const q = query(
-      collection(db, 'conversations', chatId, 'messages'),
+      collection(db, 'conversations', roomId, 'messages'),
       orderBy('timestamp', 'asc')
     )
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const msgs = snapshot.docs.map(docSnap => {
+      const msgs: Convo[] = snapshot.docs.map((docSnap) => {
         const data = docSnap.data()
         return {
-          sender: data.senderId === currentUser?.uid ? 'You' : (data.sender || selectedUser.fullName),
+          sender: data.senderId === currentUser.uid ? 'You' : data.sender || selectedUser.fullName,
           message: data.message,
-          timestamp: data.timestamp?.toDate ? data.timestamp.toDate() : new Date()
-        } as Convo
+          timestamp: data.timestamp?.toDate ? data.timestamp.toDate() : new Date(),
+        }
       })
       setRealtimeMessages(msgs)
     })
 
     return () => unsubscribe()
-  }, [selectedUser?.id, currentUser])
+  }, [selectedUser?.id, currentUser?.uid])
 
-  // Gửi tin nhắn văn bản thực tế
+  // Helper ghi tin nhắn (text / ảnh / tài liệu) vào Firestore
+  const pushMessageToRoom = async (messageContent: string, previewText: string) => {
+    if (!selectedUser?.id || !currentUser?.uid) return
+
+    const myNickname = resolveShortName(
+      currentUser.displayName || currentUser.email,
+      'Sinh Trần'
+    )
+    const roomId = getChatRoomId(currentUser.uid, selectedUser.id)
+    const convoRef = doc(db, 'conversations', roomId)
+    const docSnap = await getDoc(convoRef)
+
+    if (!docSnap.exists()) {
+      await setDoc(convoRef, {
+        participants: [currentUser.uid, selectedUser.id],
+        createdBy: currentUser.uid,
+        targetUserId: selectedUser.id,
+        fullName: selectedUser.fullName,
+        profile: selectedUser.profile || '',
+        lastMessage: previewText,
+        lastSenderId: currentUser.uid,
+        seenBy: { [currentUser.uid]: serverTimestamp() },
+        updatedAt: serverTimestamp(),
+      })
+    } else {
+      await updateDoc(convoRef, {
+        lastMessage: previewText,
+        lastSenderId: currentUser.uid,
+        seenBy: { [currentUser.uid]: serverTimestamp() },
+        updatedAt: serverTimestamp(),
+      })
+    }
+
+    await addDoc(collection(db, 'conversations', roomId, 'messages'), {
+      senderId: currentUser.uid,
+      sender: myNickname,
+      message: messageContent,
+      timestamp: serverTimestamp(),
+    })
+  }
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!inputMessage.trim() || !selectedUser?.id || !currentUser) return
+    if (!inputMessage.trim() || !selectedUser?.id || !currentUser?.uid) return
 
-    const textToSend = inputMessage
-    setInputMessage('') 
+    const text = inputMessage.trim()
+    setInputMessage('')
 
     try {
-      const myName = currentUser.displayName || currentUser.email?.split('@')[0] || 'Sinh Trần'
-      const chatId = [currentUser.uid, selectedUser.id].sort().join('_')
-      const convoRef = doc(db, 'conversations', chatId)
-      
-      const docSnap = await getDoc(convoRef)
-      if (!docSnap.exists()) {
-        await setDoc(convoRef, {
-          participants: [currentUser.uid, selectedUser.id],
-          fullName: selectedUser.fullName,
-          profile: selectedUser.profile || '',
-          updatedAt: serverTimestamp()
-        })
-      }
-
-      await addDoc(collection(db, 'conversations', chatId, 'messages'), {
-        senderId: currentUser.uid,
-        sender: myName,
-        message: textToSend,
-        timestamp: serverTimestamp()
-      })
-
-      await updateDoc(convoRef, {
-        updatedAt: serverTimestamp()
-      })
+      await pushMessageToRoom(text, text)
     } catch (error) {
-      console.error("Lỗi gửi tin nhắn:", error)
+      console.error('Lỗi gửi tin nhắn:', error)
     }
   }
 
-  const handleFileUpload = async (file: File, type: 'image' | 'doc') => {
-    if (!selectedUser?.id || !currentUser) return
+  const handleFileUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'image' | 'doc'
+  ) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !selectedUser?.id || !currentUser?.uid) return
 
-    const MAX_DEFAULT_FILE_SIZE = 50 * 1024 * 1024;
-    if (file.size > MAX_DEFAULT_FILE_SIZE) {
-      alert("⚠️ Tài liệu vượt quá giới hạn 50MB của gói tiêu chuẩn! Vui lòng nâng cấp các gói lưu trữ nâng cao.");
-      return;
+    if (file.size > MAX_FILE_SIZE) {
+      alert(
+        'File vượt quá dung lượng giới hạn 5MB. Vui lòng nâng cấp thêm không gian lưu trữ để gửi tệp lớn hơn.'
+      )
+      return
     }
 
     try {
-      const folder = type === 'image' ? 'chat_images' : 'chat_docs'
+      const folder = kind === 'image' ? 'chat_images' : 'chat_docs'
       const storageRef = ref(storage, `${folder}/${currentUser.uid}/${Date.now()}_${file.name}`)
       await uploadBytes(storageRef, file)
       const downloadURL = await getDownloadURL(storageRef)
 
-      const myName = currentUser.displayName || currentUser.email?.split('@')[0] || 'Sinh Trần'
-      const chatId = [currentUser.uid, selectedUser.id].sort().join('_')
-      const convoRef = doc(db, 'conversations', chatId)
-
-      const docSnap = await getDoc(convoRef)
-      if (!docSnap.exists()) {
-        await setDoc(convoRef, {
-          participants: [currentUser.uid, selectedUser.id],
-          fullName: selectedUser.fullName,
-          profile: selectedUser.profile || '',
-          updatedAt: serverTimestamp()
-        })
+      if (kind === 'image') {
+        await pushMessageToRoom(`[Hình ảnh]: ${downloadURL}`, 'Đã gửi một hình ảnh')
+      } else {
+        await pushMessageToRoom(
+          `[Tài liệu]: ${file.name} - ${downloadURL}`,
+          `Tài liệu: ${file.name}`
+        )
       }
-
-      const messageContent = type === 'image' ? `[Hình ảnh]: ${downloadURL}` : `[Tài liệu]: ${file.name} - ${downloadURL}`
-
-      await addDoc(collection(db, 'conversations', chatId, 'messages'), {
-        senderId: currentUser.uid,
-        sender: myName,
-        message: messageContent,
-        timestamp: serverTimestamp()
-      })
-
-      await updateDoc(convoRef, {
-        updatedAt: serverTimestamp()
-      })
     } catch (error) {
-      console.error("Lỗi tải tệp lên Storage:", error)
-      alert("Không thể tải tệp lên hệ thống lưu trữ.")
+      console.error('Lỗi tải file lên Storage:', error)
+      alert('Không thể tải file lên Storage. Vui lòng kiểm tra quyền truy cập Storage.')
     }
   }
 
-  const filteredChatList = conversations.filter(({ fullName }) =>
+  // Xóa lịch sử tin nhắn thật trong phòng chat
+  const handleClearChatHistory = async () => {
+    if (!selectedUser?.id || !currentUser?.uid) return
+    if (!confirm(`Xóa toàn bộ tin nhắn với ${selectedUser.fullName}?`)) return
+
+    try {
+      const roomId = getChatRoomId(currentUser.uid, selectedUser.id)
+      const msgsSnap = await getDocs(collection(db, 'conversations', roomId, 'messages'))
+      await Promise.all(msgsSnap.docs.map((d) => deleteDoc(d.ref)))
+      await updateDoc(doc(db, 'conversations', roomId), {
+        lastMessage: 'Đã xóa lịch sử trò chuyện',
+        updatedAt: serverTimestamp(),
+      })
+      setRealtimeMessages([])
+    } catch (error) {
+      console.error('Lỗi xóa lịch sử chat:', error)
+    } finally {
+      setShowOptionsMenu(false)
+    }
+  }
+
+  // Gọi thoại hoặc gọi video thực tế qua phòng gọi trực tuyến
+  const handleStartCall = (mode: 'audio' | 'video') => {
+    if (!selectedUser?.id || !currentUser?.uid) return
+    const roomId = getChatRoomId(currentUser.uid, selectedUser.id)
+    const callUrl =
+      mode === 'video'
+        ? `https://meet.jit.si/SinhHAI_Video_${roomId}`
+        : `https://meet.jit.si/SinhHAI_Call_${roomId}#config.startWithVideoMuted=true`
+    window.open(callUrl, '_blank', 'noopener,noreferrer')
+  }
+
+  const filteredFriends = friends.filter(({ fullName }) =>
     fullName?.toLowerCase().includes(search.trim().toLowerCase())
   )
 
-  const currentMessage = realtimeMessages.reduce(
-    (acc: Record<string, Convo[]>, obj) => {
-      try {
-        const key = format(new Date(obj.timestamp), 'd MMM, yyyy')
-        if (!acc[key]) {
-          acc[key] = []
-        }
-        acc[key].push(obj)
-      } catch (e) {
-        // Bỏ qua lỗi ngày
-      }
-      return acc
-    },
-    {}
-  )
-
-  const users = conversations.map(({ messages, ...user }) => user)
+  const groupedMessages = realtimeMessages.reduce((acc: Record<string, Convo[]>, obj) => {
+    try {
+      const key = format(new Date(obj.timestamp), 'd MMM, yyyy')
+      if (!acc[key]) acc[key] = []
+      acc[key].push(obj)
+    } catch {
+      // Bỏ qua lỗi định dạng thời gian
+    }
+    return acc
+  }, {})
 
   return (
     <>
@@ -318,36 +373,24 @@ export function Chats() {
 
       <Main fixed>
         <section className='flex h-full gap-6'>
-          {/* Left Side */}
+          {/* Danh sách bạn bè / hội thoại đã kết nối */}
           <div className='flex w-full flex-col gap-2 sm:w-56 lg:w-72 2xl:w-80'>
             <div className='sticky top-0 z-10 -mx-4 bg-background px-4 pb-3 shadow-md sm:static sm:z-auto sm:mx-0 sm:p-0 sm:shadow-none'>
               <div className='flex items-center justify-between py-2'>
-                <div className='flex gap-2 items-center'>
+                <div className='flex items-center gap-2'>
                   <h1 className='text-2xl font-bold'>Inbox</h1>
                   <MessagesSquare size={20} />
                 </div>
 
-                <div className='flex items-center gap-1'>
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    onClick={handleAddCustomUser}
-                    className='rounded-lg text-purple-700 hover:bg-purple-100'
-                    title="Thêm thành viên mới"
-                  >
-                    <UserPlus size={20} />
-                  </Button>
-
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    onClick={() => setCreateConversationDialog(true)}
-                    className='rounded-lg'
-                    title="Tạo hội thoại mới"
-                  >
-                    <Edit size={22} className='stroke-muted-foreground' />
-                  </Button>
-                </div>
+                <Button
+                  size='icon'
+                  variant='ghost'
+                  onClick={() => setCreateConversationDialog(true)}
+                  className='rounded-lg'
+                  title='Tạo cuộc trò chuyện mới'
+                >
+                  <Edit size={24} className='stroke-muted-foreground' />
+                </Button>
               </div>
 
               <label
@@ -361,7 +404,7 @@ export function Chats() {
                 <input
                   type='text'
                   className='w-full flex-1 bg-inherit text-sm focus-visible:outline-hidden'
-                  placeholder='Search chat...'
+                  placeholder='Tìm bạn bè...'
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -369,65 +412,65 @@ export function Chats() {
             </div>
 
             <ScrollArea className='-mx-3 h-full overflow-scroll p-3'>
-              {filteredChatList.length > 0 ? (
-                filteredChatList.map((chatUsr) => {
-                  const { id, profile, username, fullName } = chatUsr
-                  const hasUnread = false
+              {filteredFriends.length > 0 ? (
+                filteredFriends.map((friend) => {
+                  const hasUnread = Boolean(unreadMap[friend.id])
 
                   return (
-                    <Fragment key={id}>
-                      <div
+                    <Fragment key={friend.id}>
+                      <button
+                        type='button'
                         className={cn(
-                          'group hover:bg-accent hover:text-accent-foreground relative flex items-center justify-between w-full rounded-md px-2 py-2 text-start text-sm cursor-pointer',
-                          selectedUser?.id === id && 'sm:bg-muted'
+                          'group hover:bg-accent hover:text-accent-foreground relative',
+                          'flex w-full rounded-md px-2 py-2 text-start text-sm',
+                          selectedUser?.id === friend.id && 'sm:bg-muted'
                         )}
-                        onClick={() => {
-                          setSelectedUser(chatUsr)
-                          setMobileSelectedUser(chatUsr)
-                          setActiveCallType(null)
-                        }}
+                        onClick={() => handleSelectFriend(friend)}
                       >
-                        <div className='flex gap-2 items-center w-full relative overflow-hidden'>
-                          <Avatar className='border border-purple-200 relative flex-shrink-0'>
-                            <AvatarImage src={profile} alt={username || fullName} />
-                            <AvatarFallback className='bg-purple-100 text-purple-700 font-semibold'>
-                              {getDisplayNameInitials(fullName) || 'SH'}
-                            </AvatarFallback>
-                          </Avatar>
-                          {hasUnread && (
-                            <span className='absolute left-7 top-0 size-3 rounded-full bg-purple-600 ring-2 ring-background' />
-                          )}
-                          <div className='flex-1 overflow-hidden pr-6'>
-                            <div className='flex justify-between items-center'>
-                              <span className='font-medium block truncate'>{fullName}</span>
-                            </div>
-                            <span className='line-clamp-1 text-ellipsis text-muted-foreground group-hover:text-accent-foreground/90 text-xs'>
-                              {chatUsr.title || 'Nhấn để trò chuyện'}
+                        <div className='relative flex w-full items-center gap-2.5'>
+                          <div className='relative shrink-0'>
+                            <Avatar className='border border-purple-200'>
+                              <AvatarImage src={friend.profile} alt={friend.fullName} />
+                              <AvatarFallback className='bg-purple-100 text-xs font-semibold text-purple-700'>
+                                {getDisplayNameInitials(friend.fullName) || 'SH'}
+                              </AvatarFallback>
+                            </Avatar>
+                            {hasUnread && (
+                              <span
+                                aria-label='Tin nhắn mới'
+                                className='absolute -top-0.5 -right-0.5 size-3 rounded-full bg-red-500 ring-2 ring-background'
+                              />
+                            )}
+                          </div>
+
+                          <div className='flex-1 overflow-hidden'>
+                            <span
+                              className={cn(
+                                'block truncate text-sm',
+                                hasUnread ? 'font-bold text-foreground' : 'font-medium'
+                              )}
+                            >
+                              {friend.fullName}
+                            </span>
+                            <span className='line-clamp-1 text-ellipsis text-xs text-muted-foreground group-hover:text-accent-foreground/90'>
+                              {friend.title || 'Đang hoạt động'}
                             </span>
                           </div>
                         </div>
-
-                        <Button
-                          size='icon'
-                          variant='ghost'
-                          className='absolute right-2 h-7 w-7 text-muted-foreground hover:text-destructive hover:bg-destructive/10 opacity-60 group-hover:opacity-100 transition-opacity'
-                          onClick={(e) => handleDeleteUserFromList(id, e)}
-                          title="Xóa thành viên khỏi danh sách"
-                        >
-                          <Trash2 size={14} />
-                        </Button>
-                      </div>
+                      </button>
                       <Separator className='my-1' />
                     </Fragment>
                   )
                 })
               ) : (
-                <p className='text-center text-xs text-muted-foreground py-4'>Chưa có tài khoản nào.</p>
+                <p className='py-6 text-center text-xs text-muted-foreground'>
+                  Chưa có bạn bè nào trong danh sách. Bấm biểu tượng viết để thêm hội thoại.
+                </p>
               )}
             </ScrollArea>
           </div>
 
-          {/* Right Side */}
+          {/* Khung trò chuyện chính */}
           {selectedUser ? (
             <div
               className={cn(
@@ -435,8 +478,9 @@ export function Chats() {
                 mobileSelectedUser && 'inset-s-0 flex'
               )}
             >
-              <div className='mb-1 flex flex-none justify-between bg-card p-4 shadow-lg sm:rounded-t-md relative'>
-                <div className='flex gap-3 items-center'>
+              {/* Header hội thoại */}
+              <div className='relative mb-1 flex flex-none justify-between bg-card p-4 shadow-lg sm:rounded-t-md'>
+                <div className='flex items-center gap-3'>
                   <Button
                     size='icon'
                     variant='ghost'
@@ -446,224 +490,234 @@ export function Chats() {
                     <ArrowLeft className='rtl:rotate-180' />
                   </Button>
                   <div className='flex items-center gap-2 lg:gap-4'>
-                    <Avatar className='size-9 lg:size-11 border border-purple-200'>
-                      <AvatarImage
-                        src={selectedUser.profile}
-                        alt={selectedUser.username}
-                      />
-                      <AvatarFallback className='bg-purple-100 text-purple-700 font-bold'>
+                    <Avatar className='size-9 border border-purple-200 lg:size-11'>
+                      <AvatarImage src={selectedUser.profile} alt={selectedUser.fullName} />
+                      <AvatarFallback className='bg-purple-100 font-bold text-purple-700'>
                         {getDisplayNameInitials(selectedUser.fullName) || 'SH'}
                       </AvatarFallback>
                     </Avatar>
                     <div>
-                      <span className='col-start-2 row-span-2 text-sm font-medium lg:text-base block'>
+                      <span className='block text-sm font-medium lg:text-base'>
                         {selectedUser.fullName}
                       </span>
-                      <span className='col-start-2 row-span-2 row-start-2 line-clamp-1 block max-w-32 text-xs text-nowrap text-ellipsis text-muted-foreground lg:max-w-none lg:text-sm'>
-                        {activeCallType ? `Đang gọi ${activeCallType === 'video' ? 'Video' : 'Thoại'} trực tuyến...` : (selectedUser.title || 'Hệ thống trực tuyến')}
+                      <span className='line-clamp-1 block max-w-32 text-xs text-nowrap text-ellipsis text-muted-foreground lg:max-w-none lg:text-sm'>
+                        {selectedUser.title || 'Online'}
                       </span>
                     </div>
                   </div>
                 </div>
 
-                <div className='-me-1 flex items-center gap-1 lg:gap-2 relative'>
-                  <Button 
-                    size='icon' 
-                    variant={activeCallType === 'video' ? 'default' : 'ghost'}
-                    className={cn('hidden size-8 rounded-full sm:inline-flex lg:size-10', activeCallType === 'video' && 'bg-purple-700 text-white')}
-                    onClick={() => setActiveCallType(activeCallType === 'video' ? null : 'video')}
-                    title={activeCallType === 'video' ? "Kết thúc cuộc gọi video" : "Gọi Video trực tuyến"}
+                {/* Gọi Video, Gọi Thoại & Cài đặt */}
+                <div className='relative -me-1 flex items-center gap-1 lg:gap-2'>
+                  <Button
+                    size='icon'
+                    variant='ghost'
+                    className='hidden size-8 rounded-full sm:inline-flex lg:size-10'
+                    onClick={() => handleStartCall('video')}
+                    title='Gọi Video call'
                   >
-                    <Video size={22} className={activeCallType === 'video' ? 'text-white' : 'stroke-muted-foreground'} />
+                    <Video size={22} className='stroke-muted-foreground' />
                   </Button>
 
-                  <Button 
-                    size='icon' 
-                    variant={activeCallType === 'audio' ? 'default' : 'ghost'}
-                    className={cn('hidden size-8 rounded-full sm:inline-flex lg:size-10', activeCallType === 'audio' && 'bg-purple-700 text-white')}
-                    onClick={() => setActiveCallType(activeCallType === 'audio' ? null : 'audio')}
-                    title={activeCallType === 'audio' ? "Kết thúc cuộc gọi thoại" : "Gọi thoại bảo mật"}
+                  <Button
+                    size='icon'
+                    variant='ghost'
+                    className='hidden size-8 rounded-full sm:inline-flex lg:size-10'
+                    onClick={() => handleStartCall('audio')}
+                    title='Gọi thoại'
                   >
-                    <Phone size={22} className={activeCallType === 'audio' ? 'text-white' : 'stroke-muted-foreground'} />
+                    <Phone size={22} className='stroke-muted-foreground' />
                   </Button>
 
-                  <Button 
-                    size='icon' 
-                    variant='ghost' 
+                  <Button
+                    size='icon'
+                    variant='ghost'
                     className='h-10 rounded-md sm:h-8 sm:w-4 lg:h-10 lg:w-6'
-                    onClick={() => setShowOptionsMenu(!showOptionsMenu)}
-                    title="Cài đặt hội thoại"
+                    onClick={() => setShowOptionsMenu((prev) => !prev)}
+                    title='Cài đặt hội thoại'
                   >
                     <MoreVertical className='stroke-muted-foreground sm:size-5' />
                   </Button>
 
                   {showOptionsMenu && (
-                    <div className='absolute right-0 top-12 z-50 w-52 rounded-md border bg-popover p-1 text-popover-foreground shadow-md'>
-                      <button 
+                    <div className='absolute top-12 right-0 z-50 w-52 rounded-md border bg-popover p-1 text-popover-foreground shadow-md'>
+                      <button
+                        type='button'
                         className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent'
-                        onClick={() => { alert(`Thông tin hội thoại với: ${selectedUser.fullName}`); setShowOptionsMenu(false); }}
+                        onClick={() => {
+                          alert(`Nickname: ${selectedUser.fullName}`)
+                          setShowOptionsMenu(false)
+                        }}
                       >
-                        <UserCheck size={16} /> Xem hồ sơ đối phương
+                        <UserCheck size={16} /> Thông tin bạn bè
                       </button>
-                      <button 
-                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent text-destructive'
-                        onClick={() => { if(confirm("Xóa lịch sử trò chuyện?")) setRealtimeMessages([]); setShowOptionsMenu(false); }}
+                      <button
+                        type='button'
+                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-destructive hover:bg-accent'
+                        onClick={handleClearChatHistory}
                       >
-                        <Trash2 size={16} /> Xóa lịch sử trò chuyện
+                        <Trash2 size={16} /> Xóa lịch sử chat
                       </button>
-                      <button 
-                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent text-amber-600'
-                        onClick={() => { alert(`Đã chặn người dùng ${selectedUser.fullName}`); setShowOptionsMenu(false); }}
+                      <button
+                        type='button'
+                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-amber-600 hover:bg-accent'
+                        onClick={() => {
+                          alert(`Đã chặn ${selectedUser.fullName}`)
+                          setShowOptionsMenu(false)
+                        }}
                       >
-                        <ShieldAlert size={16} /> Chặn người dùng này
+                        <ShieldAlert size={16} /> Chặn người dùng
                       </button>
                     </div>
                   )}
                 </div>
               </div>
 
-              {activeCallType ? (
-                <div className='flex flex-1 flex-col relative bg-slate-950 sm:rounded-b-md overflow-hidden'>
-                  <div className='absolute top-3 right-3 z-10'>
-                    <Button 
-                      variant='destructive' 
-                      size='sm' 
-                      className='flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white font-medium shadow-lg'
-                      onClick={() => setActiveCallType(null)}
-                    >
-                      <PhoneOff size={16} /> Kết thúc cuộc gọi
-                    </Button>
-                  </div>
-                  <iframe
-                    src={`https://meet.jit.si/SinhHAI_${currentUser?.uid}_${selectedUser.id}#config.startWithAudioMuted=${activeCallType === 'audio' ? 'false' : 'true'}&config.startWithVideoMuted=${activeCallType === 'audio' ? 'true' : 'false'}&userInfo.displayName=${encodeURIComponent(currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Thành viên')}`}
-                    allow="camera; microphone; fullscreen; display-capture; autoplay"
-                    className='w-full h-full border-0'
-                    title="Jitsi Video Call"
-                  />
-                </div>
-              ) : (
-                <div className='flex flex-1 flex-col gap-2 rounded-md px-4 pt-0 pb-4'>
-                  <div className='flex size-full flex-1'>
-                    <div className='chat-text-container relative -me-4 flex flex-1 flex-col overflow-y-hidden'>
-                      <div className='chat-flex flex h-40 w-full grow flex-col justify-start gap-4 overflow-y-auto py-2 pe-4 pb-4'>
-                        {currentMessage &&
-                          Object.keys(currentMessage).map((key) => (
-                            <Fragment key={key}>
-                              <div className='text-center text-xs text-muted-foreground my-2'>{key}</div>
-                              {currentMessage[key].map((msg, index) => (
-                                <div
-                                  key={`${msg.sender}-${msg.timestamp}-${index}`}
+              {/* Nội dung tin nhắn trôi xuống dưới */}
+              <div className='flex flex-1 flex-col gap-2 rounded-md px-4 pt-0 pb-4'>
+                <div className='flex size-full flex-1'>
+                  <div className='chat-text-container relative -me-4 flex flex-1 flex-col overflow-y-hidden'>
+                    <div className='chat-flex flex h-40 w-full grow flex-col justify-start gap-4 overflow-y-auto py-2 pe-4 pb-4'>
+                      {Object.keys(groupedMessages).map((dateKey) => (
+                        <Fragment key={dateKey}>
+                          <div className='my-2 text-center text-xs text-muted-foreground'>
+                            {dateKey}
+                          </div>
+                          {groupedMessages[dateKey].map((msg, index) => {
+                            const isMine = msg.sender === 'You'
+                            return (
+                              <div
+                                key={`${msg.sender}-${index}`}
+                                className={cn(
+                                  'chat-box max-w-72 px-3 py-2 wrap-break-word shadow-md',
+                                  isMine
+                                    ? 'self-end rounded-[16px_16px_0_16px] bg-[#6d28d9] text-white'
+                                    : 'self-start rounded-[16px_16px_16px_0] bg-blue-100 text-slate-900 dark:bg-sky-900 dark:text-sky-100'
+                                )}
+                              >
+                                {msg.message.startsWith('[Hình ảnh]:') ? (
+                                  <a
+                                    href={msg.message.replace('[Hình ảnh]: ', '')}
+                                    target='_blank'
+                                    rel='noreferrer'
+                                  >
+                                    <img
+                                      src={msg.message.replace('[Hình ảnh]: ', '')}
+                                      alt='Hình ảnh đính kèm'
+                                      className='mt-1 max-h-44 rounded-md object-cover'
+                                    />
+                                  </a>
+                                ) : msg.message.startsWith('[Tài liệu]:') ? (
+                                  <a
+                                    href={msg.message.split(' - ')[1]}
+                                    target='_blank'
+                                    rel='noreferrer'
+                                    className='block text-xs font-semibold underline'
+                                  >
+                                    {msg.message.split(' - ')[0]}
+                                  </a>
+                                ) : (
+                                  <span>{msg.message}</span>
+                                )}
+                                <span
                                   className={cn(
-                                    'chat-box max-w-72 px-3 py-2 wrap-break-word shadow-md',
-                                    msg.sender === 'You'
-                                      ? 'self-end rounded-[16px_16px_0_16px] bg-[#6d28d9] text-white'
-                                      : 'self-start rounded-[16px_16px_16px_0] bg-blue-100 text-slate-900 dark:bg-sky-900 dark:text-sky-100'
+                                    'mt-1 block text-xs font-light italic',
+                                    isMine
+                                      ? 'text-end text-white/80'
+                                      : 'text-slate-500 dark:text-sky-300'
                                   )}
                                 >
-                                  {msg.message.startsWith('[Hình ảnh]:') ? (
-                                    <a href={msg.message.replace('[Hình ảnh]: ', '')} target="_blank" rel="noreferrer">
-                                      <img src={msg.message.replace('[Hình ảnh]: ', '')} alt="Uploaded" className="rounded-md max-h-40 object-cover mt-1" />
-                                    </a>
-                                  ) : msg.message.startsWith('[Tài liệu]:') ? (
-                                    <a href={msg.message.split(' - ')[1]} target="_blank" rel="noreferrer" className="underline text-xs block font-semibold">
-                                      📄 {msg.message.split(' - ')[0]}
-                                    </a>
-                                  ) : (
-                                    <span>{msg.message}</span>
-                                  )}
-                                  <span
-                                    className={cn(
-                                      'mt-1 block text-xs font-light italic',
-                                      msg.sender === 'You'
-                                        ? 'text-end text-white/80'
-                                        : 'text-slate-500 dark:text-sky-300'
-                                    )}
-                                  >
-                                    {msg.timestamp ? format(new Date(msg.timestamp), 'h:mm a') : ''}
-                                  </span>
-                                </div>
-                              ))}
-                            </Fragment>
-                          ))}
-                        <div ref={messagesEndRef} />
-                      </div>
+                                  {msg.timestamp ? format(new Date(msg.timestamp), 'h:mm a') : ''}
+                                </span>
+                              </div>
+                            )
+                          })}
+                        </Fragment>
+                      ))}
+                      <div ref={messagesEndRef} />
                     </div>
                   </div>
+                </div>
 
-                  <form onSubmit={handleSendMessage} className='flex w-full flex-none gap-2'>
-                    <input 
-                      type="file" 
-                      ref={imageInputRef} 
-                      className="hidden" 
-                      accept="image/*"
-                      onChange={(e) => { const f = e.target.files?.[0]; if(f) handleFileUpload(f, 'image'); }} 
-                    />
-                    <input 
-                      type="file" 
-                      ref={docInputRef} 
-                      className="hidden" 
-                      accept=".pdf,.doc,.docx,.txt,.zip"
-                      onChange={(e) => { const f = e.target.files?.[0]; if(f) handleFileUpload(f, 'doc'); }} 
-                    />
+                {/* Ô nhập tin nhắn & đính kèm */}
+                <form onSubmit={handleSendMessage} className='flex w-full flex-none gap-2'>
+                  <input
+                    type='file'
+                    ref={imageInputRef}
+                    className='hidden'
+                    accept='image/*'
+                    onChange={(e) => handleFileUpload(e, 'image')}
+                  />
+                  <input
+                    type='file'
+                    ref={docInputRef}
+                    className='hidden'
+                    accept='.pdf,.doc,.docx,.txt,.zip'
+                    onChange={(e) => handleFileUpload(e, 'doc')}
+                  />
 
-                    <div className='flex flex-1 items-center gap-2 rounded-md border border-input bg-card px-2 py-1 focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden lg:gap-4'>
-                      <div className='space-x-1'>
-                        <Button 
-                          size='icon' 
-                          type='button' 
-                          variant='ghost' 
-                          className='h-8 rounded-md'
-                          onClick={() => imageInputRef.current?.click()}
-                          title="Đính kèm ảnh"
-                        >
-                          <Plus size={20} className='stroke-muted-foreground' />
-                        </Button>
+                  <div className='flex flex-1 items-center gap-2 rounded-md border border-input bg-card px-2 py-1 focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden lg:gap-4'>
+                    <div className='space-x-1'>
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        className='h-8 rounded-md'
+                        onClick={() => imageInputRef.current?.click()}
+                        title='Đính kèm ảnh'
+                      >
+                        <Plus size={20} className='stroke-muted-foreground' />
+                      </Button>
 
-                        <Button 
-                          size='icon' 
-                          type='button' 
-                          variant='ghost' 
-                          className='hidden h-8 rounded-md lg:inline-flex'
-                          onClick={() => imageInputRef.current?.click()}
-                          title="Gửi ảnh"
-                        >
-                          <ImagePlus size={20} className='stroke-muted-foreground' />
-                        </Button>
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        className='hidden h-8 rounded-md lg:inline-flex'
+                        onClick={() => imageInputRef.current?.click()}
+                        title='Gửi ảnh'
+                      >
+                        <ImagePlus size={20} className='stroke-muted-foreground' />
+                      </Button>
 
-                        <Button 
-                          size='icon' 
-                          type='button' 
-                          variant='ghost' 
-                          className='hidden h-8 rounded-md lg:inline-flex'
-                          onClick={() => docInputRef.current?.click()}
-                          title="Gửi tài liệu"
-                        >
-                          <Paperclip size={20} className='stroke-muted-foreground' />
-                        </Button>
-                      </div>
-
-                      <label className='flex-1'>
-                        <span className='sr-only'>Chat Text Box</span>
-                        <input
-                          type='text'
-                          placeholder='Type your messages...'
-                          value={inputMessage}
-                          onChange={(e) => setInputMessage(e.target.value)}
-                          className='h-8 w-full bg-inherit focus-visible:outline-hidden'
-                        />
-                      </label>
-
-                      <Button type='submit' variant='ghost' size='icon' className='hidden sm:inline-flex text-[#6d28d9]'>
-                        <Send size={20} />
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        className='hidden h-8 rounded-md lg:inline-flex'
+                        onClick={() => docInputRef.current?.click()}
+                        title='Gửi tài liệu'
+                      >
+                        <Paperclip size={20} className='stroke-muted-foreground' />
                       </Button>
                     </div>
-                    
-                    <Button type='submit' className='h-full sm:hidden bg-[#6d28d9] text-white'>
-                      <Send size={18} /> Send
+
+                    <label className='flex-1'>
+                      <span className='sr-only'>Chat Text Box</span>
+                      <input
+                        type='text'
+                        placeholder='Type your messages...'
+                        value={inputMessage}
+                        onChange={(e) => setInputMessage(e.target.value)}
+                        className='h-8 w-full bg-inherit focus-visible:outline-hidden'
+                      />
+                    </label>
+
+                    <Button
+                      type='submit'
+                      variant='ghost'
+                      size='icon'
+                      className='hidden text-[#6d28d9] sm:inline-flex'
+                    >
+                      <Send size={20} />
                     </Button>
-                  </form>
-                </div>
-              )}
+                  </div>
+
+                  <Button type='submit' className='h-full bg-[#6d28d9] text-white sm:hidden'>
+                    <Send size={18} /> Send
+                  </Button>
+                </form>
+              </div>
             </div>
           ) : (
             <div
@@ -678,10 +732,13 @@ export function Chats() {
                 <div className='space-y-2 text-center'>
                   <h1 className='text-xl font-semibold'>Your messages</h1>
                   <p className='text-sm text-muted-foreground'>
-                    Send a message to start a chat.
+                    Chọn một người bạn hoặc bắt đầu cuộc trò chuyện mới.
                   </p>
                 </div>
-                <Button className='bg-[#6d28d9] text-white hover:bg-purple-800' onClick={() => setCreateConversationDialog(true)}>
+                <Button
+                  className='bg-[#6d28d9] text-white hover:bg-purple-800'
+                  onClick={() => setCreateConversationDialog(true)}
+                >
                   Send message
                 </Button>
               </div>
@@ -690,13 +747,10 @@ export function Chats() {
         </section>
 
         <NewChat
-          users={users}
+          users={friends}
           open={createConversationDialogOpened}
           onOpenChange={setCreateConversationDialog}
-          onSelectNewChat={(chatData) => {
-            setSelectedUser(chatData)
-            setMobileSelectedUser(chatData)
-          }}
+          onSelectNewChat={(chatData) => handleSelectFriend(chatData)}
         />
       </Main>
     </>
