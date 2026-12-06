@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
+import { Separator } from '@/components/ui/separator'
+import { SidebarTrigger } from '@/components/ui/sidebar'
 
 type HeaderProps = React.HTMLAttributes<HTMLElement> & {
   fixed?: boolean
@@ -14,18 +16,15 @@ export function Header({ className, fixed, children, ...props }: HeaderProps) {
       setOffset(document.body.scrollTop || document.documentElement.scrollTop)
     }
 
-    // Add scroll listener to the body
     document.addEventListener('scroll', onScroll, { passive: true })
-
-    // Clean up the event listener on unmount
     return () => document.removeEventListener('scroll', onScroll)
   }, [])
 
   return (
     <header
       className={cn(
-        'z-50 h-16',
-        fixed && 'header-fixed peer/header sticky top-0 w-[inherit]',
+        'z-40 h-14 sm:h-16 w-full max-w-full',
+        fixed && 'header-fixed peer/header sticky top-0',
         offset > 10 && fixed ? 'shadow' : 'shadow-none',
         className
       )}
@@ -33,14 +32,17 @@ export function Header({ className, fixed, children, ...props }: HeaderProps) {
     >
       <div
         className={cn(
-          'relative flex h-full items-center gap-3 p-4 sm:gap-4',
+          'relative flex h-full w-full min-w-0 items-center gap-2 px-2.5 sm:gap-3 sm:px-4',
           offset > 10 &&
             fixed &&
-            'after:absolute after:inset-0 after:-z-10 after:bg-background/20 after:backdrop-blur-lg'
+            'after:absolute after:inset-0 after:-z-10 after:bg-background/80 after:backdrop-blur-lg'
         )}
       >
-        {/* Đã lược bỏ SidebarTrigger và Separator để giải phóng không gian, giúp logo và tiêu đề hiển thị trọn vẹn */}
-        {children}
+        <SidebarTrigger className='shrink-0' />
+        <Separator orientation='vertical' className='h-5 shrink-0' />
+        <div className='flex min-w-0 flex-1 items-center gap-2 overflow-hidden'>
+          {children}
+        </div>
       </div>
     </header>
   )
