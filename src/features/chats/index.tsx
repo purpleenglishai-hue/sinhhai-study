@@ -637,14 +637,19 @@ export function Chats() {
     })
   }
 
-  // Cộng dung lượng sau khi upload; luôn hiển thị cảnh báo thuê bao dung lượng (mốc 300MB) nhưng vẫn cho dùng tiếp
+// Cộng dung lượng sau khi upload; luôn hiển thị cảnh báo thuê bao dung lượng (mốc 300MB) nhưng vẫn cho dùng tiếp
   const recordStorageAfterUpload = async (fileBytes: number, customNotice?: string) => {
     if (!currentUser?.uid) return
     const nextTotal = usedStorageBytes + fileBytes
     const usedMb = (nextTotal / (1024 * 1024)).toFixed(1)
+    const limitMb = Math.round(STORAGE_SOFT_LIMIT_BYTES / (1024 * 1024))
+    const isOverLimit = nextTotal > STORAGE_SOFT_LIMIT_BYTES
+
     setQuotaNoticeText(
       customNotice ||
-        `Dung lượng đang sử dụng: ${usedMb} MB (gói miễn phí cảnh báo thuê bao từ 300MB). Vui lòng đăng ký thuê bao dung lượng lưu trữ để lưu trữ ổn định; bạn vẫn có thể tiếp tục gửi tệp.`
+        (isOverLimit
+          ? `Bạn đã sử dụng ${usedMb} MB, vượt mốc miễn phí ${limitMb} MB. Vui lòng đăng ký thuê bao dung lượng lưu trữ để tiếp tục lưu trữ ổn định; hệ thống vẫn cho phép bạn gửi tệp hiện tại.`
+          : `Dung lượng đang sử dụng: ${usedMb} MB / ${limitMb} MB miễn phí. Vui lòng đăng ký thuê bao dung lượng lưu trữ để mở rộng không gian; bạn vẫn có thể tiếp tục gửi tệp.`)
     )
     setShowQuotaModal(true)
     try {
