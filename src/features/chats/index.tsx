@@ -634,6 +634,14 @@ export function Chats() {
     }
   }
 
+  // Gắn lại stream vào video element khi chuyển sang toàn màn hình video call
+  useEffect(() => {
+    if (callMode === 'video' && localStreamRef.current && localVideoRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current
+      localVideoRef.current.play().catch(() => {})
+    }
+  }, [callMode])
+
   // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling (hỗ trợ mọi thiết bị có camera/micro)
   const startCall = async (mode: 'audio' | 'video') => {
     if (!selectedUser?.id || !currentUser?.uid) return
@@ -673,7 +681,6 @@ export function Chats() {
       callDocIdRef.current = callRoomId
       const callDocRef = doc(db, 'calls', callRoomId)
 
-      // Xóa candidate cũ của lượt gọi trước
       const oldCands = await getDocs(collection(callDocRef, 'candidates'))
       await Promise.all(oldCands.docs.map((d) => deleteDoc(d.ref)))
 
@@ -1145,21 +1152,21 @@ export function Chats() {
                   <Button
                     size='icon'
                     variant='ghost'
-                    className='hidden size-8 rounded-full sm:inline-flex lg:size-10'
+                    className='inline-flex size-8 rounded-full lg:size-10'
                     onClick={() => startCall('video')}
-                    title='Gọi video trong khung chat'
+                    title='Gọi video'
                   >
-                    <Video size={22} className='stroke-muted-foreground' />
+                    <Video size={20} className='stroke-muted-foreground lg:size-[22px]' />
                   </Button>
 
                   <Button
                     size='icon'
                     variant='ghost'
-                    className='hidden size-8 rounded-full sm:inline-flex lg:size-10'
+                    className='inline-flex size-8 rounded-full lg:size-10'
                     onClick={() => startCall('audio')}
-                    title='Gọi thoại trong khung chat'
+                    title='Gọi thoại'
                   >
-                    <Phone size={22} className='stroke-muted-foreground' />
+                    <Phone size={20} className='stroke-muted-foreground lg:size-[22px]' />
                   </Button>
 
                   <Button
@@ -1230,8 +1237,8 @@ export function Chats() {
                 </div>
               )}
 
-              {/* Giao diện gọi thoại / gọi video ngay bên trong khung chat */}
-              {callMode && (
+              {/* Giao diện gọi thoại */}
+              {callMode === 'audio' && (
                 <div className='mx-4 mt-2 flex flex-col gap-3 rounded-lg border border-purple-300 bg-slate-950 p-4 text-white shadow-md'>
                   <div className='flex items-center justify-between'>
                     <div className='flex items-center gap-2'>
@@ -1252,24 +1259,6 @@ export function Chats() {
 
                   <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
 
-                  {callMode === 'video' && (
-                    <div className='grid grid-cols-2 gap-3'>
-                      <video
-                        ref={remoteVideoRef}
-                        autoPlay
-                        playsInline
-                        className='h-44 w-full rounded-md bg-slate-900 object-cover'
-                      />
-                      <video
-                        ref={localVideoRef}
-                        autoPlay
-                        playsInline
-                        muted
-                        className='h-44 w-full rounded-md bg-slate-800 object-cover'
-                      />
-                    </div>
-                  )}
-
                   <div className='flex items-center justify-center gap-3 pt-1'>
                     <Button
                       size='icon'
@@ -1280,22 +1269,6 @@ export function Chats() {
                     >
                       {micEnabled ? <Mic size={18} /> : <MicOff size={18} className='text-red-500' />}
                     </Button>
-
-                    {callMode === 'video' && (
-                      <Button
-                        size='icon'
-                        variant='secondary'
-                        className='rounded-full'
-                        onClick={toggleCam}
-                        title={camEnabled ? 'Tắt camera' : 'Bật camera'}
-                      >
-                        {camEnabled ? (
-                          <Video size={18} />
-                        ) : (
-                          <VideoOff size={18} className='text-red-500' />
-                        )}
-                      </Button>
-                    )}
 
                     <Button
                       size='icon'
@@ -1482,6 +1455,79 @@ export function Chats() {
             </div>
           )}
         </section>
+
+        {/* Màn hình gọi video toàn màn hình: cam đối phương full màn hình, cam mình nhỏ 1 góc */}
+        {callMode === 'video' && (
+          <div className='fixed inset-0 z-50 flex h-dvh w-screen flex-col justify-between bg-slate-950 text-white'>
+            <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
+
+            {/* Camera đối phương / người gọi toàn màn hình */}
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              className='h-full w-full object-cover'
+            />
+
+            {/* Thanh trạng thái trên cùng */}
+            <div className='pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent p-4'>
+              <div className='flex items-center gap-2.5'>
+                <span className='size-2.5 rounded-full bg-red-500 animate-pulse' />
+                <span className='text-sm font-semibold sm:text-base'>
+                  {selectedUser?.fullName || 'Cuộc gọi video'} — {callStatus} ({formatDuration(callSeconds)})
+                </span>
+              </div>
+            </div>
+
+            {/* Camera của mình thu nhỏ nằm 1 góc */}
+            <div className='absolute right-4 bottom-24 h-36 w-24 overflow-hidden rounded-xl border-2 border-purple-400 bg-slate-900 shadow-2xl sm:bottom-24 sm:h-40 sm:w-28'>
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className='h-full w-full object-cover'
+              />
+            </div>
+
+            {/* Cụm nút điều khiển cuộc gọi ở đáy màn hình */}
+            <div className='absolute inset-x-0 bottom-0 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 to-transparent p-5'>
+              <Button
+                size='icon'
+                variant='secondary'
+                className='size-12 rounded-full'
+                onClick={toggleMic}
+                title={micEnabled ? 'Tắt mic' : 'Bật mic'}
+              >
+                {micEnabled ? <Mic size={20} /> : <MicOff size={20} className='text-red-500' />}
+              </Button>
+
+              <Button
+                size='icon'
+                variant='secondary'
+                className='size-12 rounded-full'
+                onClick={toggleCam}
+                title={camEnabled ? 'Tắt camera' : 'Bật camera'}
+              >
+                {camEnabled ? (
+                  <Video size={20} />
+                ) : (
+                  <VideoOff size={20} className='text-red-500' />
+                )}
+              </Button>
+
+              <Button
+                size='icon'
+                variant='destructive'
+                className='size-12 rounded-full'
+                onClick={() => endCall(true)}
+                title='Kết thúc cuộc gọi'
+              >
+                <PhoneOff size={20} />
+              </Button>
+            </div>
+          </div>
+        )}
 
         {/* Dialog thông báo vượt 100MB nhưng vẫn cho tiếp tục tải lên */}
         {showQuotaModal && (
