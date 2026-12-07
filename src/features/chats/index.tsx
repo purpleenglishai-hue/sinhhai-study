@@ -1104,7 +1104,7 @@ export function Chats() {
   const users = conversations.map(({ messages, ...user }) => user)
 
   return (
-    <>
+    <Fragment>
       <Header>
         <Search className='me-auto' />
         <ThemeSwitch />
@@ -1414,4 +1414,308 @@ export function Chats() {
                     <div className='chat-flex flex h-40 w-full grow flex-col justify-start gap-4 overflow-y-auto py-2 pe-4 pb-4'>
                       {Object.keys(groupedMessages).map((dateKey) => (
                         <Fragment key={dateKey}>
-                          <div className='my
+                          <div className='my-2 text-center text-xs text-muted-foreground'>
+                            {dateKey}
+                          </div>
+                          {groupedMessages[dateKey].map((msg, index) => (
+                            <div
+                              key={`${msg.sender}-${msg.timestamp}-${index}`}
+                              className={cn(
+                                'chat-box max-w-72 px-3 py-2 wrap-break-word shadow-md',
+                                msg.sender === 'You'
+                                  ? 'self-end rounded-[16px_16px_0_16px] bg-[#6d28d9] text-white'
+                                  : 'self-start rounded-[16px_16px_16px_0] bg-blue-100 text-slate-900 dark:bg-sky-900 dark:text-sky-100'
+                              )}
+                            >
+                              {msg.message.startsWith('[Hình ảnh]:') ? (
+                                <a
+                                  href={msg.message.replace('[Hình ảnh]: ', '')}
+                                  target='_blank'
+                                  rel='noreferrer'
+                                >
+                                  <img
+                                    src={msg.message.replace('[Hình ảnh]: ', '')}
+                                    alt='Uploaded'
+                                    className='mt-1 max-h-40 rounded-md object-cover'
+                                  />
+                                </a>
+                              ) : msg.message.startsWith('[Tài liệu]:') ? (
+                                <a
+                                  href={msg.message.split(' - ')[1]}
+                                  target='_blank'
+                                  rel='noreferrer'
+                                  className='block text-xs font-semibold underline'
+                                >
+                                  {msg.message.split(' - ')[0]}
+                                </a>
+                              ) : (
+                                <span>{msg.message}</span>
+                              )}
+                              <span
+                                className={cn(
+                                  'mt-1 block text-xs font-light italic',
+                                  msg.sender === 'You'
+                                    ? 'text-end text-white/80'
+                                    : 'text-slate-500 dark:text-sky-300'
+                                )}
+                              >
+                                {msg.timestamp ? format(new Date(msg.timestamp), 'h:mm a') : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </Fragment>
+                      ))}
+                      <div ref={messagesEndRef} />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Form nhập tin nhắn & gửi ảnh/tài liệu */}
+                <form onSubmit={handleSendMessage} className='flex w-full flex-none gap-2'>
+                  <input
+                    type='file'
+                    ref={imageInputRef}
+                    className='hidden'
+                    accept='image/*'
+                    multiple
+                    onChange={handleImageUpload}
+                  />
+                  <input
+                    type='file'
+                    ref={docInputRef}
+                    className='hidden'
+                    accept='.pdf,.doc,.docx,.txt,.zip,video/*'
+                    multiple
+                    onChange={handleDocUpload}
+                  />
+
+                  <div className='flex flex-1 items-center gap-2 rounded-md border border-input bg-card px-2 py-1 focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden lg:gap-4'>
+                    <div className='space-x-1'>
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        disabled={uploading}
+                        className='h-8 rounded-md'
+                        onClick={() => imageInputRef.current?.click()}
+                        title='Đính kèm ảnh (tối đa 50 ảnh/lần)'
+                      >
+                        <Plus size={20} className='stroke-muted-foreground' />
+                      </Button>
+
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        disabled={uploading}
+                        className='hidden h-8 rounded-md lg:inline-flex'
+                        onClick={() => imageInputRef.current?.click()}
+                        title='Gửi ảnh (tối đa 50 ảnh/lần)'
+                      >
+                        <ImagePlus size={20} className='stroke-muted-foreground' />
+                      </Button>
+
+                      <Button
+                        size='icon'
+                        type='button'
+                        variant='ghost'
+                        disabled={uploading}
+                        className='hidden h-8 rounded-md lg:inline-flex'
+                        onClick={() => docInputRef.current?.click()}
+                        title='Gửi tài liệu / video (tối đa 2 video/lần)'
+                      >
+                        <Paperclip size={20} className='stroke-muted-foreground' />
+                      </Button>
+                    </div>
+
+                    <label className='flex-1'>
+                      <span className='sr-only'>Chat Text Box</span>
+                      <input
+                        type='text'
+                        placeholder={uploading ? 'Đang tải tệp lên...' : 'Type your messages...'}
+                        value={inputMessage}
+                        onChange={(e) => setInputMessage(e.target.value)}
+                        className='h-8 w-full bg-inherit focus-visible:outline-hidden'
+                      />
+                    </label>
+
+                    <Button
+                      type='submit'
+                      variant='ghost'
+                      size='icon'
+                      className='hidden text-[#6d28d9] sm:inline-flex'
+                    >
+                      <Send size={20} />
+                    </Button>
+                  </div>
+
+                  <Button type='submit' className='h-full bg-[#6d28d9] text-white sm:hidden'>
+                    <Send size={18} /> Send
+                  </Button>
+                </form>
+              </div>
+            </div>
+          ) : (
+            <div
+              className={cn(
+                'absolute inset-0 start-full z-50 hidden w-full flex-1 flex-col justify-center rounded-md border bg-card shadow-xs sm:static sm:z-auto sm:flex'
+              )}
+            >
+              <div className='flex flex-col items-center space-y-6'>
+                <div className='flex size-16 items-center justify-center rounded-full border-2 border-purple-300 bg-purple-50 text-[#6d28d9]'>
+                  <MessagesSquare className='size-8' />
+                </div>
+                <div className='space-y-2 text-center'>
+                  <h1 className='text-xl font-semibold'>Your messages</h1>
+                  <p className='text-sm text-muted-foreground'>
+                    Chọn một tài khoản trong danh sách để bắt đầu nhắn tin.
+                  </p>
+                </div>
+                <Button
+                  className='bg-[#6d28d9] text-white hover:bg-purple-800'
+                  onClick={() => setCreateConversationDialog(true)}
+                >
+                  Send message
+                </Button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Thông báo nổi toàn màn hình khi có cuộc gọi / video call đến */}
+        {incomingCall && !callMode && (
+          <div className='fixed top-4 right-4 z-[60] flex max-w-sm items-center justify-between gap-3 rounded-xl border border-purple-400 bg-purple-950/95 p-3.5 text-white shadow-2xl'>
+            <div className='flex items-center gap-2.5 min-w-0'>
+              <PhoneIncoming size={18} className='shrink-0 animate-bounce text-purple-300' />
+              <span className='truncate text-sm font-medium'>
+                {incomingCall.callerName} đang gọi {incomingCall.mode === 'video' ? 'video' : 'thoại'}...
+              </span>
+            </div>
+            <div className='flex shrink-0 items-center gap-1.5'>
+              <Button
+                size='sm'
+                onClick={acceptIncomingCall}
+                className='bg-emerald-600 hover:bg-emerald-700 text-white'
+              >
+                Nghe máy
+              </Button>
+              <Button size='sm' variant='destructive' onClick={rejectIncomingCall}>
+                Từ chối
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Màn hình gọi video toàn màn hình đồng bộ mọi thiết bị: cam người được gọi full, cam mình nhỏ 1 góc */}
+        {callMode === 'video' && (
+          <div className='fixed inset-0 z-50 flex h-dvh w-full overflow-hidden flex-col justify-between bg-slate-950 text-white'>
+            <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
+
+            {/* Camera người được gọi / đối phương toàn màn hình */}
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              className='h-full w-full object-cover'
+            />
+
+            {/* Thanh trạng thái trên cùng */}
+            <div className='pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent p-4'>
+              <div className='flex items-center gap-2.5'>
+                <span className='size-2.5 rounded-full bg-red-500 animate-pulse' />
+                <span className='text-sm font-semibold sm:text-base'>
+                  {selectedUser?.fullName || 'Cuộc gọi video'} — {callStatus} ({formatDuration(callSeconds)})
+                </span>
+              </div>
+            </div>
+
+            {/* Camera của mình thu nhỏ nằm 1 góc */}
+            <div className='fixed right-4 bottom-24 z-10 h-32 w-24 overflow-hidden rounded-xl border-2 border-purple-400 bg-slate-900 shadow-2xl sm:h-40 sm:w-28'>
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className='h-full w-full object-cover'
+              />
+            </div>
+
+            {/* Cụm nút điều khiển cuộc gọi ở đáy màn hình */}
+            <div className='fixed inset-x-0 bottom-0 z-10 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 to-transparent p-5'>
+              <Button
+                size='icon'
+                variant='secondary'
+                className='size-12 rounded-full'
+                onClick={toggleMic}
+                title={micEnabled ? 'Tắt mic' : 'Bật mic'}
+              >
+                {micEnabled ? <Mic size={20} /> : <MicOff size={20} className='text-red-500' />}
+              </Button>
+
+              <Button
+                size='icon'
+                variant='secondary'
+                className='size-12 rounded-full'
+                onClick={toggleCam}
+                title={camEnabled ? 'Tắt camera' : 'Bật camera'}
+              >
+                {camEnabled ? (
+                  <Video size={20} />
+                ) : (
+                  <VideoOff size={20} className='text-red-500' />
+                )}
+              </Button>
+
+              <Button
+                size='icon'
+                variant='destructive'
+                className='size-12 rounded-full'
+                onClick={() => endCall(true)}
+                title='Kết thúc cuộc gọi'
+              >
+                <PhoneOff size={20} />
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Dialog cảnh báo thuê bao dung lượng lưu trữ (mốc 300MB) nhưng vẫn cho tiếp tục tải lên */}
+        {showQuotaModal && (
+          <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4'>
+            <div className='w-full max-w-md rounded-lg border bg-card p-5 text-card-foreground shadow-lg'>
+              <h2 className='text-base font-semibold'>Cảnh báo thuê bao dung lượng lưu trữ</h2>
+              <p className='mt-2 text-sm text-muted-foreground'>
+                {quotaNoticeText ||
+                  'Vui lòng nâng cấp/đăng ký thuê bao dung lượng lưu trữ (mốc cảnh báo 300MB) để sử dụng thoải mái hơn. Hệ thống vẫn cho phép bạn tiếp tục gửi tệp hiện tại.'}
+              </p>
+              <div className='mt-4 flex justify-end gap-2'>
+                <Button variant='outline' onClick={() => setShowQuotaModal(false)}>
+                  Tiếp tục dùng
+                </Button>
+                <Button
+                  className='bg-[#6d28d9] text-white hover:bg-purple-800'
+                  onClick={() => {
+                    setShowQuotaModal(false)
+                    window.location.href = STORAGE_PLAN_URL
+                  }}
+                >
+                  Thuê bao dung lượng
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <NewChat
+          users={users}
+          open={createConversationDialogOpened}
+          onOpenChange={setCreateConversationDialog}
+          onSelectNewChat={(chatData) => {
+            setSelectedUser(chatData)
+            setMobileSelectedUser(chatData)
+          }}
+        />
+      </Main>
+    </Fragment>
+  )
+}
