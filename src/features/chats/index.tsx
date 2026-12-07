@@ -303,9 +303,9 @@ export function Chats() {
         const name = getRealName(user)
         const avatar = getRealAvatar(user)
         await setDoc(
-          doc(db, 'users', user.uid),
+          doc(db, 'users', String(user.uid)),
           {
-            uid: user.uid,
+            uid: String(user.uid),
             email: user.email || '',
             displayName: name,
             fullName: name,
@@ -353,36 +353,38 @@ export function Chats() {
 
   // Lắng nghe realtime danh sách bạn bè/đã thêm + các cuộc trò chuyện 2 chiều có tham gia của currentUser
   useEffect(() => {
-    if (!currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    if (!myUid) return
 
     let addedIds: string[] = []
     let convDocsCache: Array<{ id: string; data: any }> = []
     const profileMap: Record<string, { name: string; avatar: string; username: string }> = {}
 
     const syncProfile = async (uid: string, fallbackData?: any) => {
-      if (profileMap[uid]) return profileMap[uid]
+      const cleanUid = String(uid)
+      if (profileMap[cleanUid]) return profileMap[cleanUid]
       try {
-        const snap = await getDoc(doc(db, 'users', uid))
+        const snap = await getDoc(doc(db, 'users', cleanUid))
         if (snap.exists()) {
           const uData = snap.data() as any
           const name = getRealName(uData)
-          profileMap[uid] = {
+          profileMap[cleanUid] = {
             name,
             avatar: getRealAvatar(uData),
             username: uData.username || name,
           }
-          return profileMap[uid]
+          return profileMap[cleanUid]
         }
       } catch {
         // Bỏ qua lỗi đọc user
       }
       const name = getRealName(fallbackData)
-      profileMap[uid] = {
+      profileMap[cleanUid] = {
         name,
         avatar: getRealAvatar(fallbackData),
         username: fallbackData?.username || name,
       }
-      return profileMap[uid]
+      return profileMap[cleanUid]
     }
 
     const rebuildInboxList = async () => {
@@ -400,8 +402,10 @@ export function Chats() {
 
       for (const cDoc of convDocsCache) {
         const cData = cDoc.data
-        const participants: string[] = Array.isArray(cData.participants) ? cData.participants : []
-        const otherUid = participants.find((id) => id && id !== currentUser.uid)
+        const participants: string[] = Array.isArray(cData.participants)
+          ? cData.participants.map((p: any) => String(p))
+          : []
+        const otherUid = participants.find((id) => id && id !== myUid)
         if (!otherUid) continue
 
         const hasActivity = Boolean(cData.lastMessage || cData.lastSenderId)
@@ -412,19 +416,19 @@ export function Chats() {
         }
 
         const lastMsgAt: Date | undefined = cData.updatedAt?.toDate ? cData.updatedAt.toDate() : undefined
-        const lastReadByMe: Date | undefined = cData.lastRead?.[currentUser.uid]?.toDate
-          ? cData.lastRead[currentUser.uid].toDate()
+        const lastReadByMe: Date | undefined = cData.lastRead?.[myUid]?.toDate
+          ? cData.lastRead[myUid].toDate()
           : undefined
 
-        const isViewing = selectedUser?.id === otherUid
+        const isViewing = String(selectedUser?.id || '') === otherUid
         const hasUnread =
           !isViewing &&
-          Boolean(cData.lastSenderId && cData.lastSenderId !== currentUser.uid) &&
+          Boolean(cData.lastSenderId && String(cData.lastSenderId) !== myUid) &&
           (!lastReadByMe || (lastMsgAt && lastMsgAt > lastReadByMe))
 
         metaByOtherUid[otherUid] = {
           lastMessageText: cData.lastMessage || '',
-          lastSenderId: cData.lastSenderId || '',
+          lastSenderId: cData.lastSenderId ? String(cData.lastSenderId) : '',
           lastMessageAt: lastMsgAt,
           hasUnread,
           fallbackProfile: cData.participantProfiles?.[otherUid] || {
@@ -435,7 +439,7 @@ export function Chats() {
       }
 
       const targetUids = Array.from(new Set([...addedIds, ...convPartnerIds])).filter(
-        (id) => id && id !== currentUser.uid
+        (id) => id && id !== myUid
       )
 
       await Promise.all(
@@ -471,7 +475,7 @@ export function Chats() {
       setConversations(uniqueList)
     }
 
-    const unsubMyUser = onSnapshot(doc(db, 'users', currentUser.uid), async (mySnap) => {
+    const unsubMyUser = onSnapshot(doc(db, 'users', myUid), async (mySnap) => {
       const myData = mySnap.exists() ? (mySnap.data() as any) : {}
       setUsedStorageBytes(Number(myData.usedStorageBytes || 0))
 
@@ -482,14 +486,18 @@ export function Chats() {
           : []
 
       addedIds = Array.from(
-        new Set(rawAdded.filter((id) => typeof id === 'string' && id.trim() && id !== currentUser.uid))
+        new Set(
+          rawAdded
+            .filter((id) => typeof id === 'string' && id.trim() && id.trim() !== myUid)
+            .map((id) => id.trim())
+        )
       )
       await rebuildInboxList()
     })
 
     const qConvs = query(
       collection(db, 'conversations'),
-      where('participants', 'array-contains', currentUser.uid)
+      where('participants', 'array-contains', myUid)
     )
 
     const unsubConvs = onSnapshot(qConvs, async (snap) => {
@@ -505,11 +513,12 @@ export function Chats() {
 
   // Lắng nghe cuộc gọi đến hai chiều + phát thông báo & chuông báo
   useEffect(() => {
-    if (!currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    if (!myUid) return
 
     const qCalls = query(
       collection(db, 'calls'),
-      where('calleeId', '==', currentUser.uid),
+      where('calleeId', '==', myUid),
       where('status', '==', 'calling')
     )
 
@@ -526,15 +535,18 @@ export function Chats() {
 
       let callerAvatar = ''
       try {
-        const uSnap = await getDoc(doc(db, 'users', cData.callerId))
-        if (uSnap.exists()) callerAvatar = getRealAvatar(uSnap.data())
+        const callerUid = String(cData.callerId || '')
+        if (callerUid) {
+          const uSnap = await getDoc(doc(db, 'users', callerUid))
+          if (uSnap.exists()) callerAvatar = getRealAvatar(uSnap.data())
+        }
       } catch {
         // Bỏ qua
       }
 
       const callInfo: IncomingCallData = {
-        roomId: callDoc.id,
-        callerId: cData.callerId,
+        roomId: String(callDoc.id),
+        callerId: String(cData.callerId || ''),
         callerName: cData.callerName || 'Thành viên',
         callerAvatar,
         mode: cData.mode === 'video' ? 'video' : 'audio',
@@ -554,14 +566,16 @@ export function Chats() {
   }, [currentUser?.uid, callMode])
 
   const markAsRead = async (targetUid: string) => {
-    if (!currentUser?.uid || !targetUid) return
-    const chatId = getRoomId(currentUser.uid, targetUid)
+    const myUid: string = String(currentUser?.uid || '')
+    const cleanTarget: string = String(targetUid || '')
+    if (!myUid || !cleanTarget) return
+    const chatId = getRoomId(myUid, cleanTarget)
     try {
       await setDoc(
         doc(db, 'conversations', chatId),
         {
           lastRead: {
-            [currentUser.uid]: serverTimestamp(),
+            [myUid]: serverTimestamp(),
           },
         },
         { merge: true }
@@ -573,13 +587,15 @@ export function Chats() {
 
   // Lắng nghe tin nhắn real-time theo phòng chat chung
   useEffect(() => {
-    if (!selectedUser?.id || !currentUser?.uid) {
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (!targetId || !myUid) {
       setRealtimeMessages([])
       return
     }
 
-    const chatId = getRoomId(currentUser.uid, selectedUser.id)
-    markAsRead(selectedUser.id)
+    const chatId = getRoomId(myUid, targetId)
+    void markAsRead(targetId)
 
     const q = query(
       collection(db, 'conversations', chatId, 'messages'),
@@ -590,8 +606,8 @@ export function Chats() {
       const msgs = snapshot.docs.map((docSnap) => {
         const data = docSnap.data()
         return {
-          sender: data.senderId === currentUser.uid ? 'You' : (data.sender || selectedUser.fullName),
-          message: data.message,
+          sender: String(data.senderId) === myUid ? 'You' : (data.sender || selectedUser?.fullName || 'Thành viên'),
+          message: String(data.message || ''),
           timestamp: data.timestamp?.toDate ? data.timestamp.toDate() : new Date(),
         } as Convo
       })
@@ -602,15 +618,17 @@ export function Chats() {
   }, [selectedUser?.id, currentUser?.uid])
 
   const persistMessage = async (messageText: string) => {
-    if (!selectedUser?.id || !currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (!targetId || !myUid) return
     const myName = getRealName(currentUser)
     const myAvatar = getRealAvatar(currentUser)
-    const chatId = getRoomId(currentUser.uid, selectedUser.id)
+    const chatId = getRoomId(myUid, targetId)
     const convoRef = doc(db, 'conversations', chatId)
 
     await setDoc(
-      doc(db, 'users', currentUser.uid),
-      { friends: arrayUnion(selectedUser.id) },
+      doc(db, 'users', myUid),
+      { friends: arrayUnion(targetId) },
       { merge: true }
     )
 
@@ -619,13 +637,13 @@ export function Chats() {
       await setDoc(
         convoRef,
         {
-          participants: [currentUser.uid, selectedUser.id],
+          participants: [myUid, targetId],
           participantProfiles: {
-            [currentUser.uid]: { name: myName, avatar: myAvatar },
-            [selectedUser.id]: { name: selectedUser.fullName, avatar: selectedUser.profile || '' },
+            [myUid]: { name: myName, avatar: myAvatar },
+            [targetId]: { name: selectedUser?.fullName || 'Thành viên', avatar: selectedUser?.profile || '' },
           },
-          otherName: selectedUser.fullName,
-          otherAvatar: selectedUser.profile || '',
+          otherName: selectedUser?.fullName || 'Thành viên',
+          otherAvatar: selectedUser?.profile || '',
           createdAt: serverTimestamp(),
         },
         { merge: true }
@@ -633,7 +651,7 @@ export function Chats() {
     }
 
     await addDoc(collection(db, 'conversations', chatId, 'messages'), {
-      senderId: currentUser.uid,
+      senderId: myUid,
       sender: myName,
       message: messageText,
       timestamp: serverTimestamp(),
@@ -641,15 +659,16 @@ export function Chats() {
 
     await updateDoc(convoRef, {
       lastMessage: messageText,
-      lastSenderId: currentUser.uid,
+      lastSenderId: myUid,
       updatedAt: serverTimestamp(),
-      [`lastRead.${currentUser.uid}`]: serverTimestamp(),
+      [`lastRead.${myUid}`]: serverTimestamp(),
     })
   }
 
   // Cộng dung lượng sau khi upload thành công; vượt 300MB cảnh báo thuê bao lưu trữ nhưng vẫn cho gửi
   const recordStorageAfterUpload = async (fileBytes: number) => {
-    if (!currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    if (!myUid) return
     const nextTotal = usedStorageBytes + fileBytes
     if (nextTotal > STORAGE_SOFT_LIMIT_BYTES) {
       setQuotaNoticeText(
@@ -659,7 +678,7 @@ export function Chats() {
     }
     try {
       await setDoc(
-        doc(db, 'users', currentUser.uid),
+        doc(db, 'users', myUid),
         { usedStorageBytes: increment(fileBytes) },
         { merge: true }
       )
@@ -670,7 +689,9 @@ export function Chats() {
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!inputMessage.trim() || !selectedUser?.id || !currentUser) return
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (!inputMessage.trim() || !targetId || !myUid) return
 
     const textToSend = inputMessage.trim()
     setInputMessage('')
@@ -686,7 +707,9 @@ export function Chats() {
   const handleMediaBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawFiles = Array.from(e.target.files || [])
     e.target.value = ''
-    if (rawFiles.length === 0 || !selectedUser?.id || !currentUser) return
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (rawFiles.length === 0 || !targetId || !myUid) return
 
     const images = rawFiles.filter((f) => f.type.startsWith('image/'))
     const videos = rawFiles.filter((f) => f.type.startsWith('video/'))
@@ -721,7 +744,7 @@ export function Chats() {
       for (const file of acceptedFiles) {
         const isVideo = file.type.startsWith('video/')
         const folder = isVideo ? 'chat_videos' : 'chat_images'
-        const storageRef = ref(storage, `${folder}/${currentUser.uid}/${Date.now()}_${file.name}`)
+        const storageRef = ref(storage, `${folder}/${myUid}/${Date.now()}_${file.name}`)
         await uploadBytes(storageRef, file)
         const downloadURL = await getDownloadURL(storageRef)
         await recordStorageAfterUpload(file.size)
@@ -738,7 +761,9 @@ export function Chats() {
   const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || [])
     e.target.value = ''
-    if (files.length === 0 || !selectedUser?.id || !currentUser) return
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (files.length === 0 || !targetId || !myUid) return
 
     const totalDocBytes = files.reduce((sum, f) => sum + f.size, 0)
     if (usedStorageBytes + totalDocBytes > STORAGE_SOFT_LIMIT_BYTES) {
@@ -756,7 +781,7 @@ export function Chats() {
     setUploading(true)
     try {
       for (const file of files) {
-        const storageRef = ref(storage, `chat_docs/${currentUser.uid}/${Date.now()}_${file.name}`)
+        const storageRef = ref(storage, `chat_docs/${myUid}/${Date.now()}_${file.name}`)
         await uploadBytes(storageRef, file)
         const downloadURL = await getDownloadURL(storageRef)
         await recordStorageAfterUpload(file.size)
@@ -806,7 +831,9 @@ export function Chats() {
 
   // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling
   const startCall = async (mode: 'audio' | 'video') => {
-    if (!selectedUser?.id || !currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (!targetId || !myUid) return
 
     try {
       stopRingTone()
@@ -842,7 +869,7 @@ export function Chats() {
         }
       }
 
-      const callRoomId = getRoomId(currentUser.uid, selectedUser.id)
+      const callRoomId: string = getRoomId(myUid, targetId)
       callDocIdRef.current = callRoomId
       const callDocRef = doc(db, 'calls', callRoomId)
 
@@ -852,7 +879,7 @@ export function Chats() {
       pc.onicecandidate = async (event) => {
         if (event.candidate) {
           await addDoc(collection(callDocRef, 'candidates'), {
-            from: currentUser.uid,
+            from: myUid,
             candidate: event.candidate.toJSON(),
           })
         }
@@ -865,9 +892,9 @@ export function Chats() {
       await pc.setLocalDescription(offer)
 
       await setDoc(callDocRef, {
-        callerId: currentUser.uid,
+        callerId: myUid,
         callerName: getRealName(currentUser),
-        calleeId: selectedUser.id,
+        calleeId: targetId,
         mode,
         status: 'calling',
         offer: { type: offer.type, sdp: offer.sdp },
@@ -886,7 +913,7 @@ export function Chats() {
           setCallStatus('Đã kết nối')
         }
         if (data.status === 'rejected' || data.status === 'ended') {
-          endCall(false)
+          void endCall(false)
         }
       })
 
@@ -894,7 +921,7 @@ export function Chats() {
         for (const change of snap.docChanges()) {
           if (change.type === 'added') {
             const cData = change.doc.data()
-            if (cData.from !== currentUser.uid && cData.candidate) {
+            if (String(cData.from) !== myUid && cData.candidate) {
               if (pc.remoteDescription) {
                 try {
                   await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
@@ -926,14 +953,16 @@ export function Chats() {
 
   // Phía nhận nghe máy toàn màn hình trên mọi thiết bị (iPad, iPhone, Android, Laptop)
   const acceptIncomingCall = async () => {
-    if (!incomingCall || !currentUser?.uid) return
+    const myUid: string = String(currentUser?.uid || '')
+    if (!incomingCall || !myUid) return
 
     stopRingTone()
     const activeCall = incomingCall
+    const activeRoomId: string = String(activeCall.roomId)
     setIncomingCall(null)
 
     const callerUser: ExtendedChatUser = {
-      id: activeCall.callerId,
+      id: String(activeCall.callerId),
       fullName: activeCall.callerName,
       username: activeCall.callerName,
       title: 'Đang gọi',
@@ -976,13 +1005,13 @@ export function Chats() {
         }
       }
 
-      callDocIdRef.current = activeCall.roomId
-      const callDocRef = doc(db, 'calls', activeCall.roomId)
+      callDocIdRef.current = activeRoomId
+      const callDocRef = doc(db, 'calls', activeRoomId)
 
       pc.onicecandidate = async (event) => {
         if (event.candidate) {
           await addDoc(collection(callDocRef, 'candidates'), {
-            from: currentUser.uid,
+            from: myUid,
             candidate: event.candidate.toJSON(),
           })
         }
@@ -1004,7 +1033,7 @@ export function Chats() {
       const unsubDoc = onSnapshot(callDocRef, (snap) => {
         const data = snap.data()
         if (data?.status === 'ended') {
-          endCall(false)
+          void endCall(false)
         }
       })
 
@@ -1012,7 +1041,7 @@ export function Chats() {
         for (const change of snap.docChanges()) {
           if (change.type === 'added') {
             const cData = change.doc.data()
-            if (cData.from !== currentUser.uid && cData.candidate) {
+            if (String(cData.from) !== myUid && cData.candidate) {
               if (pc.remoteDescription) {
                 try {
                   await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
@@ -1044,9 +1073,10 @@ export function Chats() {
 
   const rejectIncomingCall = async () => {
     if (!incomingCall) return
+    const roomId: string = String(incomingCall.roomId)
     stopRingTone()
-    const roomId = incomingCall.roomId
     setIncomingCall(null)
+    if (!roomId) return
     try {
       await updateDoc(doc(db, 'calls', roomId), {
         status: 'rejected',
@@ -1066,9 +1096,10 @@ export function Chats() {
       peerConnectionRef.current.close()
       peerConnectionRef.current = null
     }
-    if (updateFirestore && callDocIdRef.current) {
+    const activeDocId: string = String(callDocIdRef.current || '')
+    if (updateFirestore && activeDocId) {
       try {
-        await updateDoc(doc(db, 'calls', callDocIdRef.current), {
+        await updateDoc(doc(db, 'calls', activeDocId), {
           status: 'ended',
           updatedAt: serverTimestamp(),
         })
@@ -1097,18 +1128,20 @@ export function Chats() {
 
   // Xóa tài khoản khỏi danh sách của người dùng hiện tại
   const handleRemoveUserFromList = async (targetUid: string) => {
-    if (!currentUser?.uid || !targetUid) return
+    const myUid: string = String(currentUser?.uid || '')
+    const cleanTarget: string = String(targetUid || '')
+    if (!myUid || !cleanTarget) return
     try {
       await setDoc(
-        doc(db, 'users', currentUser.uid),
+        doc(db, 'users', myUid),
         {
-          friends: arrayRemove(targetUid),
-          addedUsers: arrayRemove(targetUid),
+          friends: arrayRemove(cleanTarget),
+          addedUsers: arrayRemove(cleanTarget),
         },
         { merge: true }
       )
-      setConversations((prev) => prev.filter((u) => u.id !== targetUid))
-      if (selectedUser?.id === targetUid) {
+      setConversations((prev) => prev.filter((u) => String(u.id) !== cleanTarget))
+      if (String(selectedUser?.id || '') === cleanTarget) {
         setSelectedUser(null)
         setMobileSelectedUser(null)
       }
@@ -1118,8 +1151,10 @@ export function Chats() {
   }
 
   const handleClearHistory = async () => {
-    if (!selectedUser?.id || !currentUser?.uid) return
-    const chatId = getRoomId(currentUser.uid, selectedUser.id)
+    const myUid: string = String(currentUser?.uid || '')
+    const targetId: string = String(selectedUser?.id || '')
+    if (!targetId || !myUid) return
+    const chatId = getRoomId(myUid, targetId)
     try {
       const snap = await getDocs(collection(db, 'conversations', chatId, 'messages'))
       await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)))
@@ -1242,7 +1277,8 @@ export function Chats() {
             <ScrollArea className='-mx-3 h-full overflow-scroll p-3'>
               {filteredChatList.length > 0 ? (
                 filteredChatList.map((chatUsr) => {
-                  const { id, profile, username, fullName, lastMessageText, hasUnread } = chatUsr
+                  const id = String(chatUsr.id)
+                  const { profile, username, fullName, lastMessageText, hasUnread } = chatUsr
                   const previewText = lastMessageText || chatUsr.title || 'Trực tuyến'
 
                   return (
@@ -1251,7 +1287,7 @@ export function Chats() {
                         className={cn(
                           'group hover:bg-accent hover:text-accent-foreground relative',
                           'flex w-full items-center justify-between rounded-md px-2 py-2 text-start text-sm',
-                          selectedUser?.id === id && 'sm:bg-muted'
+                          String(selectedUser?.id || '') === id && 'sm:bg-muted'
                         )}
                       >
                         <button
@@ -1261,7 +1297,7 @@ export function Chats() {
                             const clearedUser = { ...chatUsr, hasUnread: false }
                             setSelectedUser(clearedUser)
                             setMobileSelectedUser(clearedUser)
-                            markAsRead(id)
+                            void markAsRead(id)
                           }}
                         >
                           <div className='relative shrink-0'>
@@ -1293,7 +1329,7 @@ export function Chats() {
                           className='size-7 shrink-0 opacity-70 hover:opacity-100 hover:text-destructive'
                           onClick={(e) => {
                             e.stopPropagation()
-                            handleRemoveUserFromList(id)
+                            void handleRemoveUserFromList(id)
                           }}
                           title='Xóa tài khoản khỏi danh sách'
                         >
@@ -1353,7 +1389,7 @@ export function Chats() {
                     size='icon'
                     variant='ghost'
                     className='inline-flex size-8 rounded-full lg:size-10'
-                    onClick={() => startCall('video')}
+                    onClick={() => void startCall('video')}
                     title='Gọi video'
                   >
                     <Video size={20} className='stroke-muted-foreground lg:size-[22px]' />
@@ -1363,7 +1399,7 @@ export function Chats() {
                     size='icon'
                     variant='ghost'
                     className='inline-flex size-8 rounded-full lg:size-10'
-                    onClick={() => startCall('audio')}
+                    onClick={() => void startCall('audio')}
                     title='Gọi thoại'
                   >
                     <Phone size={20} className='stroke-muted-foreground lg:size-[22px]' />
@@ -1395,7 +1431,7 @@ export function Chats() {
                         type='button'
                         className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent'
                         onClick={() => {
-                          handleRemoveUserFromList(selectedUser.id)
+                          void handleRemoveUserFromList(String(selectedUser.id))
                           setShowOptionsMenu(false)
                         }}
                       >
@@ -1404,7 +1440,7 @@ export function Chats() {
                       <button
                         type='button'
                         className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-destructive hover:bg-accent'
-                        onClick={handleClearHistory}
+                        onClick={() => void handleClearHistory()}
                       >
                         <Trash2 size={16} /> Xóa lịch sử trò chuyện
                       </button>
@@ -1659,7 +1695,7 @@ export function Chats() {
                 size='icon'
                 variant='destructive'
                 className='size-12 rounded-full'
-                onClick={() => endCall(true)}
+                onClick={() => void endCall(true)}
                 title='Kết thúc cuộc gọi'
               >
                 <PhoneOff size={20} />
@@ -1705,7 +1741,7 @@ export function Chats() {
                 size='icon'
                 variant='destructive'
                 className='size-12 rounded-full'
-                onClick={() => endCall(true)}
+                onClick={() => void endCall(true)}
                 title='Kết thúc cuộc gọi'
               >
                 <PhoneOff size={20} />
