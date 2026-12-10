@@ -32,6 +32,19 @@ import {
 } from '@/components/ui/sidebar'
 import { SignOutDialog } from '@/components/sign-out-dialog'
 
+/**
+ * Đường dẫn chuẩn bị cho luồng:
+ * 1. Chọn gói đăng ký: /pricing
+ * 2. Thanh toán: /checkout
+ * 3. Kích hoạt: /activate
+ */
+export const PLAN_FLOW_ROUTES = {
+  pricing: '/pricing',
+  account: '/settings/account',
+  billing: '/settings',
+  notifications: '/settings/notifications',
+} as const
+
 export function NavUser() {
   const { isMobile } = useSidebar()
   const [open, setOpen] = useDialogState()
@@ -90,7 +103,7 @@ export function NavUser() {
     name:
       currentUser.displayName ||
       currentUser.email?.split('@')[0] ||
-      'Tài khoản sinhHAI',
+      'Thành viên sinhHAI',
     email: currentUser.email || '',
     avatar: currentUser.photoURL || '/avatars/avatar.png',
   }
@@ -146,29 +159,31 @@ export function NavUser() {
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
-                <DropdownMenuItem>
-                  <Sparkles />
-                  Upgrade to Pro
+                <DropdownMenuItem asChild>
+                  <Link to={PLAN_FLOW_ROUTES.pricing as any}>
+                    <Sparkles className='text-purple-600 dark:text-purple-400' />
+                    <span>Nâng cấp gói Pro</span>
+                  </Link>
                 </DropdownMenuItem>
               </DropdownMenuGroup>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
                 <DropdownMenuItem asChild>
-                  <Link to='/settings/account'>
+                  <Link to={PLAN_FLOW_ROUTES.account as any}>
                     <BadgeCheck />
-                    Account
+                    <span>Tài khoản</span>
                   </Link>
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
-                  <Link to='/settings'>
+                  <Link to={PLAN_FLOW_ROUTES.billing as any}>
                     <CreditCard />
-                    Billing
+                    <span>Gói cước & Hóa đơn</span>
                   </Link>
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
-                  <Link to='/settings/notifications'>
+                  <Link to={PLAN_FLOW_ROUTES.notifications as any}>
                     <Bell />
-                    Notifications
+                    <span>Thông báo</span>
                   </Link>
                 </DropdownMenuItem>
               </DropdownMenuGroup>
@@ -178,7 +193,7 @@ export function NavUser() {
                 onClick={() => setOpen(true)}
               >
                 <LogOut />
-                Sign out
+                <span>Đăng xuất</span>
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
