@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Loader2, LogIn, Globe } from 'lucide-react'
+import { ArrowLeft, Loader2, LogIn, Globe } from 'lucide-react'
 import { toast } from 'sonner'
 import { IconFacebook } from '@/assets/brand-icons'
 import { useAuthStore } from '@/stores/auth-store'
@@ -132,33 +132,46 @@ export function SignIn2() {
   }
 
   return (
-    <div className='relative flex min-h-svh flex-col items-center justify-center bg-background px-4 py-6'>
+    <div className='relative flex min-h-svh flex-col items-center justify-center bg-background px-4 py-12'>
+      {/* Nút quay về trang chủ để tham quan không cần đăng nhập */}
+      <div className='absolute top-4 left-4 sm:top-6 sm:left-6'>
+        <a
+          href='/'
+          className='inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-1.5 text-sm font-medium text-muted-foreground shadow-xs transition-colors hover:bg-accent hover:text-foreground'
+        >
+          <ArrowLeft className='size-4' />
+          <span>Về trang chủ</span>
+        </a>
+      </div>
+
       <div className='w-full max-w-md space-y-6'>
-        
         {/* Logo & Tên thương hiệu sinhHAI chính giữa */}
-        <div className='flex flex-col items-center justify-center space-y-2 text-center'>
+        <a
+          href='/'
+          className='flex flex-col items-center justify-center space-y-2 text-center transition-opacity hover:opacity-85'
+        >
           <div className='flex items-center justify-center gap-3'>
-            <img 
-              src='/images/logo.png' 
-              alt='sinhHAI Logo' 
-              className='h-10 w-10 object-contain' 
+            <img
+              src='/images/logo.png'
+              alt='sinhHAI Logo'
+              className='h-10 w-10 object-contain'
             />
             <h1 className='text-3xl font-extrabold tracking-tight text-foreground'>
               sinh<span className='text-purple-600 dark:text-purple-400'>HAI</span>
             </h1>
           </div>
-        </div>
+        </a>
 
         {/* Khung Form Đăng nhập */}
         <div className='rounded-2xl border bg-card p-6 shadow-sm sm:p-8'>
-          <div className='flex flex-col space-y-2 text-start mb-6'>
+          <div className='mb-6 flex flex-col space-y-2 text-start'>
             <h2 className='text-xl font-semibold tracking-tight'>Sign in</h2>
             <p className='text-sm text-muted-foreground'>
               Enter your email and password below to log into your account.{' '}
-              Don't have an account?{' '}
+              Don&apos;t have an account?{' '}
               <Link
                 to='/sign-up'
-                className='text-nowrap underline underline-offset-4 hover:text-primary font-medium text-foreground'
+                className='font-medium text-nowrap text-foreground underline underline-offset-4 hover:text-primary'
               >
                 Sign Up
               </Link>
@@ -216,18 +229,18 @@ export function SignIn2() {
               </div>
 
               <div className='grid grid-cols-2 gap-2'>
-                <Button 
-                  variant='outline' 
-                  type='button' 
-                  disabled={isLoading} 
+                <Button
+                  variant='outline'
+                  type='button'
+                  disabled={isLoading}
                   onClick={handleGoogleSignIn}
                 >
-                  <Globe className='h-4 w-4 mr-1 text-blue-500' /> Google
+                  <Globe className='mr-1 h-4 w-4 text-blue-500' /> Google
                 </Button>
-                <Button 
-                  variant='outline' 
-                  type='button' 
-                  disabled={isLoading} 
+                <Button
+                  variant='outline'
+                  type='button'
+                  disabled={isLoading}
                   onClick={handleFacebookSignIn}
                 >
                   <IconFacebook className='h-4 w-4' /> Facebook
@@ -250,7 +263,6 @@ export function SignIn2() {
             </p>
           </div>
         </div>
-
       </div>
     </div>
   )
