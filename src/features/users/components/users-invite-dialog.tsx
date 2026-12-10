@@ -29,9 +29,11 @@ import { roles } from '../data/data'
 const formSchema = z.object({
   email: z.email({
     error: (iss) =>
-      iss.input === '' ? 'Please enter an email to invite.' : undefined,
+      iss.input === ''
+        ? 'Vui lòng nhập email để gửi lời mời.'
+        : 'Địa chỉ email không hợp lệ.',
   }),
-  role: z.string().min(1, 'Role is required.'),
+  role: z.string().min(1, 'Vui lòng chọn vai trò.'),
   desc: z.string().optional(),
 })
 
@@ -68,11 +70,11 @@ export function UsersInviteDialog({
       <DialogContent className='sm:max-w-md'>
         <DialogHeader className='text-start'>
           <DialogTitle className='flex items-center gap-2'>
-            <MailPlus /> Invite User
+            <MailPlus className='size-5' /> Mời thành viên
           </DialogTitle>
           <DialogDescription>
-            Invite new user to join your team by sending them an email
-            invitation. Assign a role to define their access level.
+            Mời thành viên mới tham gia nhóm học tập bằng cách gửi lời mời qua
+            email. Chọn vai trò để phân quyền truy cập tương ứng.
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -90,7 +92,7 @@ export function UsersInviteDialog({
                   <FormControl>
                     <Input
                       type='email'
-                      placeholder='eg: john.doe@gmail.com'
+                      placeholder='Ví dụ: nguyenvana@gmail.com'
                       {...field}
                     />
                   </FormControl>
@@ -103,11 +105,11 @@ export function UsersInviteDialog({
               name='role'
               render={({ field }) => (
                 <FormItem>
-                  <FormLabel>Role</FormLabel>
+                  <FormLabel>Vai trò</FormLabel>
                   <SelectDropdown
                     defaultValue={field.value}
                     onValueChange={field.onChange}
-                    placeholder='Select a role'
+                    placeholder='Chọn vai trò'
                     items={roles.map(({ label, value }) => ({
                       label,
                       value,
@@ -121,12 +123,12 @@ export function UsersInviteDialog({
               control={form.control}
               name='desc'
               render={({ field }) => (
-                <FormItem className=''>
-                  <FormLabel>Description (optional)</FormLabel>
+                <FormItem>
+                  <FormLabel>Ghi chú (không bắt buộc)</FormLabel>
                   <FormControl>
                     <Textarea
                       className='resize-none'
-                      placeholder='Add a personal note to your invitation (optional)'
+                      placeholder='Thêm lời nhắn cá nhân vào lời mời (không bắt buộc)'
                       {...field}
                     />
                   </FormControl>
@@ -138,10 +140,10 @@ export function UsersInviteDialog({
         </Form>
         <DialogFooter className='gap-y-2'>
           <DialogClose asChild>
-            <Button variant='outline'>Cancel</Button>
+            <Button variant='outline'>Hủy</Button>
           </DialogClose>
           <Button type='submit' form='user-invite-form'>
-            Invite <Send />
+            Gửi lời mời <Send className='ms-1 size-4' />
           </Button>
         </DialogFooter>
       </DialogContent>
