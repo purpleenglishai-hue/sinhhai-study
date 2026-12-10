@@ -6,7 +6,7 @@ import { ProfileDropdown } from '@/components/profile-dropdown'
 import { Search } from '@/components/search'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { Button } from '@/components/ui/button'
-import { Sparkles, FileText, Loader2, ExternalLink, Trash2, Send, LayoutGrid, List, BookOpen, HelpCircle, FileSpreadsheet, KeyRound } from 'lucide-react'
+import { Sparkles, FileText, Loader2, ExternalLink, Trash2, Send, LayoutGrid, List, BookOpen, HelpCircle, FileSpreadsheet } from 'lucide-react'
 
 // Import Firebase chuẩn từ dự án
 import { storage, auth } from '@/firebase'
@@ -20,22 +20,18 @@ interface FileItem {
   isImage: boolean
 }
 
-const OPENAI_KEY_STORAGE_KEY = 'sinhhai_temp_openai_api_key'
+const CANDIDATE_MODELS = [
+  'gpt-4.1-mini',
+  'gpt-4.1',
+  'gpt-4o-mini',
+  'gpt-4o',
+]
 
 function StoragePage() {
   const [currentUser, setCurrentUser] = useState<any>(auth.currentUser)
   const [uploading, setUploading] = useState<boolean>(false)
   const [progress, setProgress] = useState<number>(0)
   const [files, setFiles] = useState<FileItem[]>([])
-
-  // API key tạm để test demo trước khi dùng API thương mại cho user
-  const [tempApiKey, setTempApiKey] = useState<string>(() => {
-    try {
-      return localStorage.getItem(OPENAI_KEY_STORAGE_KEY) || ''
-    } catch {
-      return ''
-    }
-  })
 
   // Trạng thái kiểu hiển thị: 'grid' (Bìa sách) hoặc 'list' (Danh sách)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
@@ -47,20 +43,7 @@ function StoragePage() {
   const [userPrompt, setUserPrompt] = useState<string>('')
 
   const getActiveOpenAIKey = () => {
-    return (tempApiKey || import.meta.env.VITE_OPENAI_API_KEY || '').trim()
-  }
-
-  const handleSaveTempKey = (val: string) => {
-    setTempApiKey(val)
-    try {
-      if (val.trim()) {
-        localStorage.setItem(OPENAI_KEY_STORAGE_KEY, val.trim())
-      } else {
-        localStorage.removeItem(OPENAI_KEY_STORAGE_KEY)
-      }
-    } catch {
-      // Bỏ qua nếu trình duyệt chặn localStorage
-    }
+    return (import.meta.env.VITE_OPENAI_API_KEY || '').trim()
   }
 
   // Theo dõi trạng thái đăng nhập thực tế của user
@@ -163,7 +146,7 @@ function StoragePage() {
   const callOpenAIWithStorageFile = async (file: FileItem, promptText: string): Promise<string> => {
     const apiKey = getActiveOpenAIKey()
     if (!apiKey) {
-      return "⚠️ Chưa có OpenAI API Key (sk-...). Hãy nhập API key tạm ở ô phía trên hoặc cấu hình VITE_OPENAI_API_KEY trên Cloudflare Pages để AI phân tích dữ liệu thật."
+      return "⚠️ Chưa cấu hình VITE_OPENAI_API_KEY trên Cloudflare Pages (hoặc chưa build lại sau khi thêm biến)."
     }
 
     let extractedText = ''
@@ -173,8 +156,10 @@ function StoragePage() {
         if (resFile.ok) {
           const blob = await resFile.blob()
           const rawText = await blob.text()
-          // Lọc ký tự điều khiển nhị phân nếu là PDF/EPUB/DOCX để tránh nhiễu
-          const cleaned = rawText.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ').replace(/\s{3,}/g, ' ').trim()
+          const cleaned = rawText
+            .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+            .replace(/\s{3,}/g, ' ')
+            .trim()
           extractedText = cleaned.slice(0, 12000)
         }
       } catch {
@@ -201,33 +186,51 @@ function StoragePage() {
       text: instruction,
     })
 
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini',
-        messages: [
-          {
-            role: 'system',
-            content: 'Bạn là trợ lý AI đọc và phân tích tài liệu/hình ảnh của sinhHAI. Trả lời rõ ràng, chính xác bằng tiếng Việt.',
-          },
-          {
-            role: 'user',
-            content: userContent,
-          },
-        ],
-      }),
-    })
+    const envModel = (import.meta.env.VITE_OPENAI_MODEL || '').trim()
+    const modelsToTry = envModel
+      ? [envModel, ...CANDIDATE_MODELS.filter((m) => m !== envModel)]
+      : CANDIDATE_MODELS
 
-    const data = await response.json()
-    if (!response.ok) {
-      throw new Error(data?.error?.message || 'Lỗi gọi OpenAI API')
+    let lastErrorMessage = 'Lỗi gọi OpenAI API'
+
+    for (const modelName of modelsToTry) {
+      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: modelName,
+          messages: [
+            {
+              role: 'system',
+              content: 'Bạn là trợ lý AI đọc và phân tích tài liệu/hình ảnh của sinhHAI. Trả lời rõ ràng, chính xác bằng tiếng Việt.',
+            },
+            {
+              role: 'user',
+              content: userContent,
+            },
+          ],
+        }),
+      })
+
+      const data = await response.json()
+      if (response.ok) {
+        return data?.choices?.[0]?.message?.content?.trim() || 'Không thể phân tích nội dung tài liệu này.'
+      }
+
+      const errMsg = data?.error?.message || 'Lỗi gọi OpenAI API'
+      lastErrorMessage = errMsg
+      const noAccess =
+        errMsg.toLowerCase().includes('does not have access to model') ||
+        errMsg.toLowerCase().includes('model_not_found')
+      if (!noAccess) {
+        throw new Error(errMsg)
+      }
     }
 
-    return data?.choices?.[0]?.message?.content?.trim() || 'Không thể phân tích nội dung tài liệu này.'
+    throw new Error(lastErrorMessage)
   }
 
   // Bắt đầu phân tích tài liệu thực tế với OpenAI API
@@ -293,17 +296,7 @@ function StoragePage() {
             <p className='text-muted-foreground text-sm'>Quản lý sách/tài liệu cá nhân dung lượng lớn (tới 1GB) và phân tích chuyên sâu cùng AI.</p>
           </div>
 
-          <div className='flex items-center gap-3 flex-wrap'>
-            <div className='flex items-center gap-1.5 bg-background border rounded-md px-2.5 py-1.5 text-xs'>
-              <KeyRound className='size-3.5 text-purple-600 shrink-0' />
-              <input
-                type='password'
-                value={tempApiKey}
-                onChange={(e) => handleSaveTempKey(e.target.value)}
-                placeholder='OpenAI API key tạm (sk-...)'
-                className='w-44 bg-transparent focus-visible:outline-hidden'
-              />
-            </div>
+          <div className='flex items-center gap-3'>
             <span className='text-xs font-medium bg-purple-100 text-purple-700 px-3 py-1.5 rounded-full dark:bg-purple-950 dark:text-purple-300'>
               🚀 Hỗ trợ tệp lớn: Tối đa 1GB
             </span>
