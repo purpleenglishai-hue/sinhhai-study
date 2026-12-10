@@ -6,7 +6,7 @@ import { ProfileDropdown } from '@/components/profile-dropdown'
 import { Search } from '@/components/search'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { Button } from '@/components/ui/button'
-import { Sparkles, FileText, Loader2, ExternalLink, Trash2, Send, LayoutGrid, List, BookOpen, HelpCircle, FileSpreadsheet } from 'lucide-react'
+import { Sparkles, FileText, Loader2, ExternalLink, Trash2, Send, LayoutGrid, List, BookOpen, HelpCircle, FileSpreadsheet, KeyRound } from 'lucide-react'
 
 // Import Firebase chuẩn từ dự án
 import { storage, auth } from '@/firebase'
@@ -20,12 +20,23 @@ interface FileItem {
   isImage: boolean
 }
 
+const OPENAI_KEY_STORAGE_KEY = 'sinhhai_temp_openai_api_key'
+
 function StoragePage() {
   const [currentUser, setCurrentUser] = useState<any>(auth.currentUser)
   const [uploading, setUploading] = useState<boolean>(false)
   const [progress, setProgress] = useState<number>(0)
   const [files, setFiles] = useState<FileItem[]>([])
-  
+
+  // API key tạm để test demo trước khi dùng API thương mại cho user
+  const [tempApiKey, setTempApiKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem(OPENAI_KEY_STORAGE_KEY) || ''
+    } catch {
+      return ''
+    }
+  })
+
   // Trạng thái kiểu hiển thị: 'grid' (Bìa sách) hoặc 'list' (Danh sách)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
 
@@ -34,6 +45,23 @@ function StoragePage() {
   const [analyzing, setAnalyzing] = useState<boolean>(false)
   const [chatHistory, setChatHistory] = useState<{ role: 'ai' | 'user'; text: string }[]>([])
   const [userPrompt, setUserPrompt] = useState<string>('')
+
+  const getActiveOpenAIKey = () => {
+    return (tempApiKey || import.meta.env.VITE_OPENAI_API_KEY || '').trim()
+  }
+
+  const handleSaveTempKey = (val: string) => {
+    setTempApiKey(val)
+    try {
+      if (val.trim()) {
+        localStorage.setItem(OPENAI_KEY_STORAGE_KEY, val.trim())
+      } else {
+        localStorage.removeItem(OPENAI_KEY_STORAGE_KEY)
+      }
+    } catch {
+      // Bỏ qua nếu trình duyệt chặn localStorage
+    }
+  }
 
   // Theo dõi trạng thái đăng nhập thực tế của user
   useEffect(() => {
@@ -57,17 +85,16 @@ function StoragePage() {
       const filePromises = res.items.map(async (itemRef: StorageReference) => {
         const url = await getDownloadURL(itemRef)
         const originalName = itemRef.name.includes('_') ? itemRef.name.substring(itemRef.name.indexOf('_') + 1) : itemRef.name
-        
-        // Kiểm tra xem file có phải là định dạng hình ảnh hay không để hiển thị preview bìa
+
         const lowerName = originalName.toLowerCase()
         const isImage = lowerName.endsWith('.png') || lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || lowerName.endsWith('.webp') || lowerName.endsWith('.jfif')
 
-        return { 
-          name: originalName, 
-          url, 
-          size: 'Cao cấp (Hỗ trợ tài liệu lớn đến 1GB)', 
+        return {
+          name: originalName,
+          url,
+          size: 'Cao cấp (Hỗ trợ tài liệu lớn đến 1GB)',
           fullPath: itemRef.fullPath,
-          isImage
+          isImage,
         }
       })
       const resolvedFiles = await Promise.all(filePromises)
@@ -81,13 +108,13 @@ function StoragePage() {
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file || !currentUser) {
-      alert("Vui lòng đăng nhập lại để tải tài liệu lên kho cá nhân.");
-      return;
+      alert("Vui lòng đăng nhập lại để tải tài liệu lên kho cá nhân.")
+      return
     }
 
     if (file.size > 1024 * 1024 * 1024) {
-      alert("⚠️ Tài liệu vượt quá giới hạn 1GB! Vui lòng liên hệ nâng cấp gói lưu trữ chuyên sâu đặc biệt.");
-      return;
+      alert("⚠️ Tài liệu vượt quá giới hạn 1GB! Vui lòng liên hệ nâng cấp gói lưu trữ chuyên sâu đặc biệt.")
+      return
     }
 
     setUploading(true)
@@ -132,46 +159,92 @@ function StoragePage() {
     }
   }
 
-  // Bắt đầu phân tích tài liệu thực tế với Gemini API
+  // Đọc dữ liệu thực từ file trên Firebase Storage và gửi tới OpenAI API
+  const callOpenAIWithStorageFile = async (file: FileItem, promptText: string): Promise<string> => {
+    const apiKey = getActiveOpenAIKey()
+    if (!apiKey) {
+      return "⚠️ Chưa có OpenAI API Key (sk-...). Hãy nhập API key tạm ở ô phía trên hoặc cấu hình VITE_OPENAI_API_KEY trên Cloudflare Pages để AI phân tích dữ liệu thật."
+    }
+
+    let extractedText = ''
+    if (!file.isImage) {
+      try {
+        const resFile = await fetch(file.url)
+        if (resFile.ok) {
+          const blob = await resFile.blob()
+          const rawText = await blob.text()
+          // Lọc ký tự điều khiển nhị phân nếu là PDF/EPUB/DOCX để tránh nhiễu
+          const cleaned = rawText.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ').replace(/\s{3,}/g, ' ').trim()
+          extractedText = cleaned.slice(0, 12000)
+        }
+      } catch {
+        extractedText = ''
+      }
+    }
+
+    const userContent: any[] = []
+    if (file.isImage) {
+      userContent.push({
+        type: 'image_url',
+        image_url: { url: file.url },
+      })
+    }
+
+    const instruction = file.isImage
+      ? `Hãy phân tích kỹ hình ảnh "${file.name}" trên Firebase Storage và thực hiện yêu cầu: ${promptText}`
+      : extractedText
+        ? `Tệp: "${file.name}" (URL: ${file.url}). Nội dung trích xuất từ tệp:\n"""\n${extractedText}\n"""\n\nYêu cầu: ${promptText}`
+        : `Tệp: "${file.name}" (URL: ${file.url}). Không trích xuất được văn bản thuần trực tiếp từ định dạng này, hãy phân tích dựa trên tên tệp và thông tin tệp: ${promptText}`
+
+    userContent.push({
+      type: 'text',
+      text: instruction,
+    })
+
+    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'gpt-4o-mini',
+        messages: [
+          {
+            role: 'system',
+            content: 'Bạn là trợ lý AI đọc và phân tích tài liệu/hình ảnh của sinhHAI. Trả lời rõ ràng, chính xác bằng tiếng Việt.',
+          },
+          {
+            role: 'user',
+            content: userContent,
+          },
+        ],
+      }),
+    })
+
+    const data = await response.json()
+    if (!response.ok) {
+      throw new Error(data?.error?.message || 'Lỗi gọi OpenAI API')
+    }
+
+    return data?.choices?.[0]?.message?.content?.trim() || 'Không thể phân tích nội dung tài liệu này.'
+  }
+
+  // Bắt đầu phân tích tài liệu thực tế với OpenAI API
   const handleStartAnalysis = async (file: FileItem) => {
     setSelectedFile(file)
     setAnalyzing(true)
     setChatHistory([])
 
     try {
-      const apiKey = import.meta.env.VITE_GEMINI_API_KEY || ""; 
-      
-      if (!apiKey) {
-        setTimeout(() => {
-          setChatHistory([
-            { 
-              role: 'ai', 
-              text: `📌 **Báo cáo phân tích chuyên sâu cho tài liệu: ${file.name}**\n\n1. **Tổng quan:** Tài liệu dung lượng lớn đã được nạp thành công vào bộ nhớ AI.\n2. **Các luận điểm chính:** Cung cấp khung dữ liệu đầy đủ, sẵn sàng cho việc tra cứu.\n3. **Đề xuất:** Bạn có thể chọn nhanh các nút tiện ích bên dưới hoặc nhập câu hỏi bất kỳ để khai thác sâu hơn!` 
-            }
-          ])
-          setAnalyzing(false)
-        }, 1000)
-        return;
-      }
-
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [{
-              text: `Hãy đóng vai trò chuyên gia AI. Hãy đọc, phân tích cấu trúc và tóm tắt chi tiết các ý chính của tài liệu học tập dung lượng lớn này: Tên file: ${file.name}, Đường dẫn tệp: ${file.url}`
-            }]
-          }]
-        })
-      });
-
-      const data = await response.json();
-      const textResult = data.candidates?.[0]?.content?.parts?.[0]?.text || "Không thể phân tích nội dung tài liệu này.";
+      const textResult = await callOpenAIWithStorageFile(
+        file,
+        'Hãy đọc, phân tích chi tiết nội dung/hình ảnh thực của tệp này, tóm tắt các ý chính và gợi ý câu hỏi khai thác thêm.'
+      )
       setChatHistory([{ role: 'ai', text: textResult }])
-    } catch (error) {
-      console.error("Lỗi khi gọi Gemini:", error)
-      setChatHistory([{ role: 'ai', text: "⚠️ Đã xảy ra lỗi khi kết nối với trợ lý AI Gemini." }])
+    } catch (error: any) {
+      console.error("Lỗi khi gọi OpenAI:", error)
+      setChatHistory([{ role: 'ai', text: `⚠️ Đã xảy ra lỗi khi kết nối OpenAI: ${error?.message || 'Vui lòng kiểm tra API key.'}` }])
     } finally {
       setAnalyzing(false)
     }
@@ -185,33 +258,11 @@ function StoragePage() {
     setAnalyzing(true)
 
     try {
-      const apiKey = import.meta.env.VITE_GEMINI_API_KEY || "";
-      if (!apiKey) {
-        setTimeout(() => {
-          setChatHistory(prev => [...prev, { role: 'ai', text: `💡 **Phản hồi từ Gemini (Mô phỏng):** Dựa trên yêu cầu "${promptText}" cho tài liệu "${selectedFile.name}", hệ thống đã xử lý và trích xuất dữ liệu hoàn hảo.` }])
-          setAnalyzing(false)
-        }, 1000)
-        return;
-      }
-
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [{
-              text: `Dựa trên tài liệu "${selectedFile.name}" (đường dẫn: ${selectedFile.url}), hãy thực hiện yêu cầu sau một cách chuyên nghiệp: ${promptText}`
-            }]
-          }]
-        })
-      });
-
-      const data = await response.json();
-      const answer = data.candidates?.[0]?.content?.parts?.[0]?.text || "Xin lỗi, tôi chưa thể giải đáp yêu cầu này.";
+      const answer = await callOpenAIWithStorageFile(selectedFile, promptText)
       setChatHistory(prev => [...prev, { role: 'ai', text: answer }])
-    } catch (error) {
+    } catch (error: any) {
       console.error("Lỗi hỏi đáp AI:", error)
-      setChatHistory(prev => [...prev, { role: 'ai', text: "⚠️ Lỗi kết nối AI. Vui lòng thử lại." }])
+      setChatHistory(prev => [...prev, { role: 'ai', text: `⚠️ Lỗi kết nối OpenAI: ${error?.message || 'Vui lòng thử lại.'}` }])
     } finally {
       setAnalyzing(false)
     }
@@ -239,10 +290,20 @@ function StoragePage() {
         <div className='flex justify-between items-center flex-wrap gap-4'>
           <div>
             <h1 className='text-2xl font-bold tracking-tight'>Thư viện & Kho tài liệu AI</h1>
-            <p className='text-muted-foreground text-sm'>Quản lý sách/tài liệu cá nhân dung lượng lớn (tới 1GB) và phân tích chuyên sâu cùng Gemini.</p>
+            <p className='text-muted-foreground text-sm'>Quản lý sách/tài liệu cá nhân dung lượng lớn (tới 1GB) và phân tích chuyên sâu cùng AI.</p>
           </div>
-          
-          <div className='flex items-center gap-3'>
+
+          <div className='flex items-center gap-3 flex-wrap'>
+            <div className='flex items-center gap-1.5 bg-background border rounded-md px-2.5 py-1.5 text-xs'>
+              <KeyRound className='size-3.5 text-purple-600 shrink-0' />
+              <input
+                type='password'
+                value={tempApiKey}
+                onChange={(e) => handleSaveTempKey(e.target.value)}
+                placeholder='OpenAI API key tạm (sk-...)'
+                className='w-44 bg-transparent focus-visible:outline-hidden'
+              />
+            </div>
             <span className='text-xs font-medium bg-purple-100 text-purple-700 px-3 py-1.5 rounded-full dark:bg-purple-950 dark:text-purple-300'>
               🚀 Hỗ trợ tệp lớn: Tối đa 1GB
             </span>
@@ -256,27 +317,26 @@ function StoragePage() {
 
         {/* Bố cục Grid 12 cột */}
         <div className='grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 items-start'>
-          
+
           {/* Cột danh sách file (Chiếm 4 cột) */}
           <div className='lg:col-span-4 bg-card border rounded-lg p-5 shadow-sm flex flex-col h-[680px]'>
             <div className='flex items-center justify-between mb-3 pb-2 border-b'>
               <h2 className='text-base font-semibold flex items-center gap-2'>
                 <BookOpen className='size-4 text-purple-600' /> Thư viện của tôi ({files.length})
               </h2>
-              {/* Nút chuyển đổi View Mode: Bìa sách (Grid) vs Danh sách (List) */}
               <div className='flex items-center bg-muted p-1 rounded-md'>
-                <Button 
-                  size='icon' 
-                  variant={viewMode === 'grid' ? 'default' : 'ghost'} 
+                <Button
+                  size='icon'
+                  variant={viewMode === 'grid' ? 'default' : 'ghost'}
                   className={`h-6 w-6 ${viewMode === 'grid' ? 'bg-[#6d28d9] text-white' : ''}`}
                   onClick={() => setViewMode('grid')}
                   title="Hiển thị dạng Bìa sách"
                 >
                   <LayoutGrid size={13} />
                 </Button>
-                <Button 
-                  size='icon' 
-                  variant={viewMode === 'list' ? 'default' : 'ghost'} 
+                <Button
+                  size='icon'
+                  variant={viewMode === 'list' ? 'default' : 'ghost'}
                   className={`h-6 w-6 ${viewMode === 'list' ? 'bg-[#6d28d9] text-white' : ''}`}
                   onClick={() => setViewMode('list')}
                   title="Hiển thị dạng Danh sách"
@@ -294,16 +354,14 @@ function StoragePage() {
             ) : (
               <div className='flex-1 overflow-y-auto pr-1'>
                 {viewMode === 'grid' ? (
-                  /* GIAO DIỆN BÌA SÁCH / BÌA TÀI LIỆU TRỰC QUAN (CARD GRID) */
                   <div className='grid grid-cols-2 gap-3'>
                     {files.map((file, index) => (
-                      <div 
-                        key={index} 
+                      <div
+                        key={index}
                         className={`border rounded-xl p-3 flex flex-col justify-between bg-background hover:border-purple-500 transition-all cursor-pointer shadow-xs ${selectedFile?.name === file.name ? 'ring-2 ring-purple-600 bg-purple-50/20' : ''}`}
                         onClick={() => handleStartAnalysis(file)}
                       >
                         <div className='flex flex-col items-center text-center pb-2'>
-                          {/* Hiển thị ảnh bìa thực tế nếu là file ảnh, hoặc giao diện bìa sách điện tử cao cấp */}
                           {file.isImage ? (
                             <div className='w-full h-24 rounded-md overflow-hidden bg-muted mb-2 border shadow-inner flex items-center justify-center'>
                               <img src={file.url} alt={file.name} className='w-full h-full object-cover' />
@@ -320,9 +378,9 @@ function StoragePage() {
 
                         <div className='flex items-center justify-between pt-2 border-t mt-auto text-[10px] text-muted-foreground'>
                           <span className='truncate max-w-[70%]' title={file.size}>{file.size}</span>
-                          <Button 
-                            size='icon' 
-                            variant='ghost' 
+                          <Button
+                            size='icon'
+                            variant='ghost'
                             className='h-6 w-6 text-destructive hover:bg-destructive/10'
                             onClick={(e) => { e.stopPropagation(); handleDeleteFile(file); }}
                             title="Xóa"
@@ -334,7 +392,6 @@ function StoragePage() {
                     ))}
                   </div>
                 ) : (
-                  /* GIAO DIỆN DANH SÁCH (LIST VIEW) */
                   <div className='space-y-3'>
                     {files.map((file, index) => (
                       <div key={index} className='border p-3 rounded-lg flex flex-col gap-2 bg-background hover:bg-accent/40 transition-colors'>
@@ -359,9 +416,9 @@ function StoragePage() {
                                 <ExternalLink className='size-3.5 text-muted-foreground' />
                               </Button>
                             </a>
-                            <Button 
-                              size='icon' 
-                              variant='ghost' 
+                            <Button
+                              size='icon'
+                              variant='ghost'
                               className='h-7 w-7 text-destructive hover:bg-destructive/10'
                               title="Xóa"
                               onClick={() => handleDeleteFile(file)}
@@ -401,29 +458,28 @@ function StoragePage() {
               <p className='text-xs text-muted-foreground mb-3'>Chọn tài liệu ở cột bên trái và bấm <strong className='text-purple-600'>Phân tích</strong> để bắt đầu trò chuyện với AI.</p>
             )}
 
-            {/* THANH CÔNG CỤ TIỆN ÍCH NHANH (QUICK UTILITY BUTTONS TRONG KHUNG CHAT) */}
             {selectedFile && (
               <div className='flex items-center gap-2 overflow-x-auto pb-2 mb-3'>
                 <span className='text-[11px] font-semibold text-muted-foreground whitespace-nowrap'>Tiện ích nhanh:</span>
-                <Button 
-                  size='sm' 
-                  variant='outline' 
+                <Button
+                  size='sm'
+                  variant='outline'
                   className='h-7 text-xs bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 flex-shrink-0'
                   onClick={() => sendAIRequest("Hãy tóm tắt toàn bộ ý chính cốt lõi và các chương quan trọng nhất của tài liệu này.")}
                 >
                   <Sparkles size={12} className='mr-1' /> Tóm tắt nhanh
                 </Button>
-                <Button 
-                  size='sm' 
-                  variant='outline' 
+                <Button
+                  size='sm'
+                  variant='outline'
                   className='h-7 text-xs bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 flex-shrink-0'
                   onClick={() => sendAIRequest("Hãy liệt kê các từ khóa quan trọng và giải thích ý nghĩa của từng từ khóa trong tài liệu.")}
                 >
                   <FileSpreadsheet size={12} className='mr-1' /> Trích xuất từ khóa
                 </Button>
-                <Button 
-                  size='sm' 
-                  variant='outline' 
+                <Button
+                  size='sm'
+                  variant='outline'
                   className='h-7 text-xs bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 flex-shrink-0'
                   onClick={() => sendAIRequest("Hãy soạn thảo 5 câu hỏi trắc nghiệm ôn tập kèm đáp án dựa trên nội dung tài liệu này.")}
                 >
@@ -432,7 +488,6 @@ function StoragePage() {
               </div>
             )}
 
-            {/* Khu vực nội dung hội thoại/phân tích */}
             <div className='flex-1 overflow-y-auto space-y-4 pr-2 mb-4 border rounded-md p-4 bg-background'>
               {!selectedFile && (
                 <div className='flex flex-col items-center justify-center h-full text-center text-muted-foreground p-6'>
@@ -443,11 +498,11 @@ function StoragePage() {
               )}
 
               {chatHistory.map((chat, idx) => (
-                <div 
-                  key={idx} 
+                <div
+                  key={idx}
                   className={`p-4 rounded-xl text-sm leading-relaxed whitespace-pre-line shadow-xs ${
-                    chat.role === 'user' 
-                      ? 'bg-purple-600 text-white ml-12 rounded-br-none' 
+                    chat.role === 'user'
+                      ? 'bg-purple-600 text-white ml-12 rounded-br-none'
                       : 'bg-purple-50/70 dark:bg-purple-950/40 text-purple-950 dark:text-purple-200 mr-12 rounded-bl-none border border-purple-200/60'
                   }`}
                 >
@@ -458,12 +513,11 @@ function StoragePage() {
               {analyzing && (
                 <div className='flex items-center gap-2 text-xs text-muted-foreground p-2'>
                   <Loader2 className='size-4 animate-spin text-purple-600' />
-                  <span>Gemini đang đọc tài liệu và phản hồi yêu cầu của bạn...</span>
+                  <span>AI đang đọc tài liệu và phản hồi yêu cầu của bạn...</span>
                 </div>
               )}
             </div>
 
-            {/* Ô nhập câu hỏi tương tác thêm với AI */}
             {selectedFile && (
               <form onSubmit={handleSendPrompt} className='flex gap-2 mt-auto'>
                 <input
