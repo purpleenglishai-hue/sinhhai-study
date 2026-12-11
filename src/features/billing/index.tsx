@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import {
   ArrowLeft,
@@ -27,18 +27,13 @@ import {
   formatVnd,
   getAddonTotalVnd,
   getPlanTotalVnd,
-} from '../data/plans'
+} from './data/plans'
 
 export function PricingPage() {
   const navigate = useNavigate()
   const [cycle, setCycle] = useState<BillingCycle>('monthly')
   const [selectedPlanId, setSelectedPlanId] = useState<PlanId>('pro')
   const [selectedAddonId, setSelectedAddonId] = useState<string>('none')
-
-  const selectedAddon = useMemo(
-    () => STORAGE_ADDONS.find((item) => item.id === selectedAddonId) ?? null,
-    [selectedAddonId]
-  )
 
   const handleSelectPlan = (planId: PlanId) => {
     setSelectedPlanId(planId)
@@ -55,7 +50,6 @@ export function PricingPage() {
   return (
     <div className='min-h-svh bg-background px-4 py-8 sm:px-6 lg:px-8'>
       <div className='mx-auto max-w-6xl space-y-8'>
-        {/* Thanh điều hướng phía trên */}
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <Button
             variant='outline'
@@ -73,7 +67,6 @@ export function PricingPage() {
           </Badge>
         </div>
 
-        {/* Tiêu đề chính */}
         <div className='mx-auto max-w-2xl space-y-3 text-center'>
           <div className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3.5 py-1 text-xs font-medium text-purple-700 dark:text-purple-300'>
             <Sparkles className='size-3.5' />
@@ -88,7 +81,6 @@ export function PricingPage() {
             Cuối kỳ reset quota về hạn mức mới — phần dư thuộc về hệ thống.
           </p>
 
-          {/* Bộ chuyển chu kỳ Tháng / Năm */}
           <div className='pt-2'>
             <div className='inline-flex items-center rounded-xl border bg-muted/50 p-1'>
               <button
@@ -122,7 +114,6 @@ export function PricingPage() {
           </div>
         </div>
 
-        {/* 3 thẻ gói cước chính: 499k - 999k - 1.499k */}
         <div className='grid gap-6 lg:grid-cols-3'>
           {SUBSCRIPTION_PLANS.map((plan) => {
             const displayPrice =
@@ -181,14 +172,23 @@ export function PricingPage() {
                   </CardHeader>
 
                   <CardContent className='space-y-4'>
-                    <div className='rounded-lg border bg-muted/40 p-3 text-xs space-y-1'>
+                    <div className='space-y-1 rounded-lg border bg-muted/40 p-3 text-xs'>
                       <div className='font-semibold text-foreground'>
                         {plan.apiModeLabel}
                       </div>
                       <div className='text-muted-foreground'>
-                        Lưu trữ: <strong className='text-foreground'>{plan.storageGb} GB</strong> · Tối đa{' '}
-                        <strong className='text-foreground'>{plan.maxFileSize}</strong> · Băng thông{' '}
-                        <strong className='text-foreground'>{plan.bandwidthGb} GB/tháng</strong>
+                        Lưu trữ:{' '}
+                        <strong className='text-foreground'>
+                          {plan.storageGb} GB
+                        </strong>{' '}
+                        · Tối đa{' '}
+                        <strong className='text-foreground'>
+                          {plan.maxFileSize}
+                        </strong>{' '}
+                        · Băng thông{' '}
+                        <strong className='text-foreground'>
+                          {plan.bandwidthGb} GB/tháng
+                        </strong>
                       </div>
                     </div>
 
@@ -222,15 +222,18 @@ export function PricingPage() {
           })}
         </div>
 
-        {/* Khối chọn thêm gói thuê bao Kho lưu trữ & AI phân tích trên Firebase Storage */}
         <Card className='border-dashed'>
           <CardHeader>
             <CardTitle className='flex items-center gap-2 text-lg'>
               <Database className='size-5 text-purple-600' />
-              <span>Tùy chọn thuê bao mở rộng Kho lưu trữ & AI Phân tích (tùy chọn)</span>
+              <span>
+                Tùy chọn thuê bao mở rộng Kho lưu trữ & AI Phân tích (tùy chọn)
+              </span>
             </CardTitle>
             <CardDescription>
-              Cần lưu nhiều tài liệu, bài giảng hoặc chạy AI phân tích file lớn hơn? Chọn thêm gói bổ sung bên dưới trước khi sang trang thanh toán.
+              Cần lưu nhiều tài liệu, bài giảng hoặc chạy AI phân tích file lớn
+              hơn? Chọn thêm gói bổ sung bên dưới trước khi sang trang thanh
+              toán.
             </CardDescription>
           </CardHeader>
           <CardContent className='grid gap-4 md:grid-cols-3'>
