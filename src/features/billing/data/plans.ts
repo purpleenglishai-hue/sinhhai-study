@@ -8,7 +8,7 @@ export interface SubscriptionPlan {
   badge?: string
   highlighted?: boolean
   monthlyPrice: number
-  yearlyMonthlyPrice: number // Giá quy đổi/tháng khi thanh toán theo năm (-15%)
+  yearlyMonthlyPrice: number
   storageGb: number
   maxFileSize: string
   bandwidthGb: number
@@ -33,7 +33,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     name: 'Gói Cơ Bản',
     subtitle: 'Dành cho phụ huynh & người học bắt đầu dùng AI hỗ trợ học tập hằng ngày',
     monthlyPrice: 499000,
-    yearlyMonthlyPrice: 424000, // Tiết kiệm 15% khi đóng theo năm
+    yearlyMonthlyPrice: 424000,
     storageGb: 15,
     maxFileSize: '50 MB / tệp',
     bandwidthGb: 40,
