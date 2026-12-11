@@ -29,6 +29,9 @@ import {
   getPlanTotalVnd,
 } from './data/plans'
 
+const UNIFIED_BUTTON_CLASS =
+  'w-full gap-2 border-purple-600/40 bg-background text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:border-purple-400/40 dark:hover:border-purple-500 dark:hover:bg-purple-600 dark:hover:text-white'
+
 export function PricingPage() {
   const navigate = useNavigate()
   const [cycle, setCycle] = useState<BillingCycle>('monthly')
@@ -55,7 +58,10 @@ export function PricingPage() {
             variant='outline'
             size='sm'
             onClick={() => navigate({ to: '/' as any })}
-            className='gap-1.5'
+            className={cn(
+              'w-auto gap-1.5 border-purple-600/35 bg-background text-foreground transition-all duration-200',
+              'hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+            )}
           >
             <ArrowLeft className='size-4' />
             <span>Về trang chủ sinhHAI</span>
@@ -87,10 +93,10 @@ export function PricingPage() {
                 type='button'
                 onClick={() => setCycle('monthly')}
                 className={cn(
-                  'rounded-lg px-4 py-2 text-sm font-medium transition-all',
+                  'rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200',
                   cycle === 'monthly'
-                    ? 'bg-background text-foreground shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'border border-purple-600/40 bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:bg-purple-600/10 hover:text-purple-700 dark:hover:text-purple-300'
                 )}
               >
                 Thanh toán theo tháng
@@ -99,10 +105,10 @@ export function PricingPage() {
                 type='button'
                 onClick={() => setCycle('yearly')}
                 className={cn(
-                  'inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all',
+                  'inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200',
                   cycle === 'yearly'
-                    ? 'bg-background text-foreground shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'border border-purple-600/40 bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:bg-purple-600/10 hover:text-purple-700 dark:hover:text-purple-300'
                 )}
               >
                 <span>Thanh toán theo năm</span>
@@ -114,6 +120,7 @@ export function PricingPage() {
           </div>
         </div>
 
+        {/* 3 khung gói cước lớn đồng bộ viền & nút */}
         <div className='grid gap-6 lg:grid-cols-3'>
           {SUBSCRIPTION_PLANS.map((plan) => {
             const displayPrice =
@@ -125,11 +132,9 @@ export function PricingPage() {
               <Card
                 key={plan.id}
                 className={cn(
-                  'relative flex flex-col justify-between transition-all',
-                  plan.highlighted
-                    ? 'border-purple-600 shadow-md ring-1 ring-purple-600/30 dark:border-purple-400'
-                    : 'border-border',
-                  isSelected && 'bg-card'
+                  'flex flex-col justify-between border-purple-600/30 bg-card transition-all duration-200',
+                  'hover:border-purple-600 hover:shadow-md dark:border-purple-400/30 dark:hover:border-purple-400',
+                  isSelected && 'ring-1 ring-purple-600/25'
                 )}
               >
                 <div>
@@ -140,11 +145,8 @@ export function PricingPage() {
                       </CardTitle>
                       {plan.badge && (
                         <Badge
-                          className={cn(
-                            plan.highlighted
-                              ? 'bg-purple-600 text-white hover:bg-purple-600'
-                              : 'bg-secondary text-secondary-foreground'
-                          )}
+                          variant='outline'
+                          className='border-purple-600/40 text-purple-700 dark:text-purple-300'
                         >
                           {plan.badge}
                         </Badge>
@@ -172,7 +174,7 @@ export function PricingPage() {
                   </CardHeader>
 
                   <CardContent className='space-y-4'>
-                    <div className='space-y-1 rounded-lg border bg-muted/40 p-3 text-xs'>
+                    <div className='space-y-1 rounded-lg border border-border bg-muted/40 p-3 text-xs'>
                       <div className='font-semibold text-foreground'>
                         {plan.apiModeLabel}
                       </div>
@@ -205,12 +207,9 @@ export function PricingPage() {
 
                 <CardFooter className='pt-4'>
                   <Button
-                    className={cn(
-                      'w-full gap-2',
-                      plan.highlighted &&
-                        'bg-purple-600 text-white hover:bg-purple-700'
-                    )}
-                    variant={plan.highlighted ? 'default' : 'outline'}
+                    type='button'
+                    variant='outline'
+                    className={UNIFIED_BUTTON_CLASS}
                     onClick={() => handleSelectPlan(plan.id)}
                   >
                     <span>Chọn {plan.name}</span>
@@ -222,7 +221,8 @@ export function PricingPage() {
           })}
         </div>
 
-        <Card className='border-dashed'>
+        {/* Khối 3 khung nhỏ đồng bộ khung & nút hover tím */}
+        <Card className='border border-purple-600/30 bg-card dark:border-purple-400/30'>
           <CardHeader>
             <CardTitle className='flex items-center gap-2 text-lg'>
               <Database className='size-5 text-purple-600' />
@@ -237,14 +237,12 @@ export function PricingPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className='grid gap-4 md:grid-cols-3'>
-            <button
-              type='button'
-              onClick={() => setSelectedAddonId('none')}
+            <div
               className={cn(
-                'flex flex-col justify-between rounded-xl border p-4 text-start transition-all',
-                selectedAddonId === 'none'
-                  ? 'border-purple-600 bg-purple-600/5 ring-1 ring-purple-600/30'
-                  : 'hover:bg-accent/50'
+                'flex flex-col justify-between rounded-xl border border-purple-600/30 bg-background p-4 transition-all duration-200',
+                'hover:border-purple-600 hover:shadow-xs dark:border-purple-400/30 dark:hover:border-purple-400',
+                selectedAddonId === 'none' &&
+                  'border-purple-600 ring-1 ring-purple-600/30'
               )}
             >
               <div className='space-y-1'>
@@ -253,8 +251,21 @@ export function PricingPage() {
                   Dùng nguyên dung lượng & quota có sẵn của gói chính đã chọn.
                 </p>
               </div>
-              <div className='mt-3 text-sm font-bold text-purple-600'>0đ</div>
-            </button>
+              <div className='mt-4 space-y-3'>
+                <div className='text-sm font-bold text-foreground'>0đ</div>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className={UNIFIED_BUTTON_CLASS}
+                  onClick={() => setSelectedAddonId('none')}
+                >
+                  <span>
+                    {selectedAddonId === 'none' ? 'Đang chọn mặc định' : 'Chọn mức này'}
+                  </span>
+                </Button>
+              </div>
+            </div>
 
             {STORAGE_ADDONS.map((addon) => {
               const active = selectedAddonId === addon.id
@@ -264,30 +275,38 @@ export function PricingPage() {
                   : addon.monthlyPrice
 
               return (
-                <button
+                <div
                   key={addon.id}
-                  type='button'
-                  onClick={() => setSelectedAddonId(addon.id)}
                   className={cn(
-                    'flex flex-col justify-between rounded-xl border p-4 text-start transition-all',
-                    active
-                      ? 'border-purple-600 bg-purple-600/5 ring-1 ring-purple-600/30'
-                      : 'hover:bg-accent/50'
+                    'flex flex-col justify-between rounded-xl border border-purple-600/30 bg-background p-4 transition-all duration-200',
+                    'hover:border-purple-600 hover:shadow-xs dark:border-purple-400/30 dark:hover:border-purple-400',
+                    active && 'border-purple-600 ring-1 ring-purple-600/30'
                   )}
                 >
                   <div className='space-y-1'>
                     <div className='font-semibold'>{addon.name}</div>
                     <p className='text-xs text-muted-foreground'>{addon.note}</p>
                   </div>
-                  <div className='mt-3 flex items-baseline justify-between'>
-                    <span className='text-sm font-bold text-purple-600'>
-                      +{formatVnd(addonPrice)} / tháng
-                    </span>
-                    <span className='text-xs text-muted-foreground'>
-                      ({formatVnd(getAddonTotalVnd(addon, cycle))} / kỳ)
-                    </span>
+                  <div className='mt-4 space-y-3'>
+                    <div className='flex items-baseline justify-between'>
+                      <span className='text-sm font-bold text-foreground'>
+                        +{formatVnd(addonPrice)} / tháng
+                      </span>
+                      <span className='text-xs text-muted-foreground'>
+                        ({formatVnd(getAddonTotalVnd(addon, cycle))} / kỳ)
+                      </span>
+                    </div>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className={UNIFIED_BUTTON_CLASS}
+                      onClick={() => setSelectedAddonId(addon.id)}
+                    >
+                      <span>{active ? 'Đã chọn gói này' : 'Thêm gói này'}</span>
+                    </Button>
                   </div>
-                </button>
+                </div>
               )
             })}
           </CardContent>
