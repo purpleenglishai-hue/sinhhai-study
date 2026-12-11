@@ -13,6 +13,8 @@ import {
   getCreditsForMode,
 } from '../data/plans'
 
+export type QuotaAccessSource = 'paid_plan' | 'free_fallback' | 'none'
+
 export interface UserSubscription {
   planId?: PlanId | string
   planName?: string
@@ -23,6 +25,8 @@ export interface UserSubscription {
   bandwidthQuotaGb?: number
   aiCreditsMonthly?: number
   aiCreditsRemaining?: number
+  freeFallbackUsedToday?: number
+  freeFallbackDateKey?: string
   status?: 'active' | 'expired' | string
   activatedAt?: string
   expiresAt?: string
@@ -30,12 +34,20 @@ export interface UserSubscription {
 
 export interface QuotaCheckResult {
   allowed: boolean
+  source: QuotaAccessSource
+  shouldSuggestAddon: boolean
   reason?: string
   mode: AiModelModeId
   requiredCredits: number
   subscription: UserSubscription | null
   remainingCredits: number
   storageQuotaGb: number
+}
+
+const DAILY_FREE_FALLBACK_LIMIT = 20
+
+function getTodayKey(): string {
+  return new Date().toISOString().slice(0, 10)
 }
 
 export async function getUserSubscription(
@@ -59,6 +71,8 @@ export async function checkAiQuotaForMode(
   if (!sub || !sub.planName) {
     return {
       allowed: false,
+      source: 'none',
+      shouldSuggestAddon: false,
       reason:
         'Tài khoản chưa kích hoạt gói dịch vụ. Vui lòng chọn gói tại trang Bảng giá.',
       mode,
@@ -74,8 +88,10 @@ export async function checkAiQuotaForMode(
     if (!Number.isNaN(expTime) && Date.now() > expTime) {
       return {
         allowed: false,
+        source: 'none',
+        shouldSuggestAddon: true,
         reason:
-          'Gói dịch vụ của bạn đã hết hạn. Vui lòng gia hạn để tiếp tục sử dụng.',
+          'Gói dịch vụ của bạn đã hết hạn. Vui lòng gia hạn hoặc đăng ký gói bổ sung để tiếp tục dùng gói chính.',
         mode,
         requiredCredits,
         subscription: sub,
@@ -86,48 +102,103 @@ export async function checkAiQuotaForMode(
   }
 
   const planKey = (sub.planId as PlanId) || 'basic'
-  if (!modeConfig.allowedPlans.includes(planKey)) {
-    return {
-      allowed: false,
-      reason: `Chế độ "${modeConfig.name}" áp dụng cho Gói Nâng Cao và Gói VIP Full. Hãy chuyển sang chế độ Cân bằng hoặc Tiết kiệm, hoặc nâng cấp gói.`,
-      mode,
-      requiredCredits,
-      subscription: sub,
-      remainingCredits: Number(
-        sub.aiCreditsRemaining ?? sub.aiCreditsMonthly ?? 0
-      ),
-      storageQuotaGb: Number(sub.storageQuotaGb || 0),
-    }
-  }
-
   const remaining = Number(sub.aiCreditsRemaining ?? sub.aiCreditsMonthly ?? 0)
-  if (remaining < requiredCredits) {
+  const storageQuotaGb = Number(sub.storageQuotaGb || 0)
+
+  // Nếu còn đủ Credit gói chính thì kiểm tra quyền chế độ và cho dùng gói chính
+  if (remaining >= requiredCredits) {
+    if (!modeConfig.allowedPlans.includes(planKey)) {
+      return {
+        allowed: false,
+        source: 'paid_plan',
+        shouldSuggestAddon: true,
+        reason: `Chế độ "${modeConfig.name}" áp dụng cho Gói Nâng Cao và Gói VIP Full. Hãy chuyển sang chế độ Cân bằng hoặc Tiết kiệm, hoặc nâng cấp gói.`,
+        mode,
+        requiredCredits,
+        subscription: sub,
+        remainingCredits: remaining,
+        storageQuotaGb,
+      }
+    }
+
     return {
-      allowed: false,
-      reason: `Credit AI còn lại không đủ (${remaining.toLocaleString('vi-VN')} Credit, cần ${requiredCredits} Credit cho chế độ ${modeConfig.name}). Bạn có thể chọn chế độ Tiết kiệm hơn hoặc thêm gói Kho + AI Phân tích.`,
+      allowed: true,
+      source: 'paid_plan',
+      shouldSuggestAddon: false,
       mode,
       requiredCredits,
       subscription: sub,
       remainingCredits: remaining,
-      storageQuotaGb: Number(sub.storageQuotaGb || 0),
+      storageQuotaGb,
+    }
+  }
+
+  // Hết Credit gói chính nhưng gói vẫn còn hạn -> tự chuyển sang luồng miễn phí cơ bản
+  const todayKey = getTodayKey()
+  const usedToday =
+    sub.freeFallbackDateKey === todayKey
+      ? Number(sub.freeFallbackUsedToday || 0)
+      : 0
+
+  if (usedToday < DAILY_FREE_FALLBACK_LIMIT) {
+    return {
+      allowed: true,
+      source: 'free_fallback',
+      shouldSuggestAddon: true,
+      reason: `Bạn đã dùng hết Credit gói chính trong kỳ này nên đang chuyển sang chế độ miễn phí cơ bản (không pro, còn ${DAILY_FREE_FALLBACK_LIMIT - usedToday} lượt hôm nay). Bạn có thể đăng ký thêm gói bổ sung để dùng lại đầy đủ quyền lợi gói chính.`,
+      mode: 'economy',
+      requiredCredits: 0,
+      subscription: sub,
+      remainingCredits: Math.max(0, remaining),
+      storageQuotaGb,
     }
   }
 
   return {
-    allowed: true,
-    mode,
+    allowed: false,
+    source: 'none',
+    shouldSuggestAddon: true,
+    reason:
+      'Bạn đã dùng hết Credit gói chính và hết lượt miễn phí dự phòng hôm nay. Vui lòng đăng ký gói bổ sung để mở rộng hạn mức ngay.',
+    mode: 'economy',
     requiredCredits,
     subscription: sub,
-    remainingCredits: remaining,
-    storageQuotaGb: Number(sub.storageQuotaGb || 0),
+    remainingCredits: Math.max(0, remaining),
+    storageQuotaGb,
   }
 }
 
 export async function consumeAiCredits(
   uid: string,
-  creditsUsed: number
+  creditsUsed: number,
+  source: QuotaAccessSource = 'paid_plan'
 ): Promise<void> {
-  if (!uid || creditsUsed <= 0) return
+  if (!uid) return
+
+  if (source === 'free_fallback') {
+    const todayKey = getTodayKey()
+    const currentSub = await getUserSubscription(uid)
+    const prevCount =
+      currentSub?.freeFallbackDateKey === todayKey
+        ? Number(currentSub?.freeFallbackUsedToday || 0)
+        : 0
+
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        subscription: {
+          freeFallbackDateKey: todayKey,
+          freeFallbackUsedToday: prevCount + 1,
+          updatedAt: serverTimestamp(),
+        },
+      },
+      { merge: true }
+    )
+    return
+  }
+
+  if (creditsUsed <= 0) return
+
   await setDoc(
     doc(db, 'users', uid),
     {
