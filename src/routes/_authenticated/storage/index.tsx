@@ -24,6 +24,7 @@ import {
   Save,
   AlertTriangle,
   ArrowRight,
+  HardDrive,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -43,7 +44,6 @@ import {
 import {
   AI_MODEL_MODES,
   type AiModelModeId,
-  getAiModeConfig,
 } from '@/features/billing/data/plans'
 import {
   checkAiQuotaForMode,
@@ -66,7 +66,12 @@ interface ChatMessage {
   text: string
   modeUsed?: AiModelModeId
   sourceUsed?: 'paid_plan' | 'free_fallback'
-  creditsCharged?: number
+}
+
+const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
+  economy: 'Nhanh',
+  balanced: 'Cân bằng',
+  deep: 'Chuyên sâu',
 }
 
 const OPENROUTER_MODELS_BY_MODE: Record<AiModelModeId, string[]> = {
@@ -107,7 +112,7 @@ function StoragePage() {
   // Trạng thái kiểu hiển thị: 'grid' (Bìa sách) hoặc 'list' (Danh sách)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
 
-  // Chế độ model do người dùng chọn (Tiết kiệm / Cân bằng / Chuyên sâu)
+  // Chế độ model do người dùng chọn (Nhanh / Cân bằng / Chuyên sâu)
   const [selectedMode, setSelectedMode] = useState<AiModelModeId>('balanced')
   const [quotaNotice, setQuotaNotice] = useState<{
     message: string
@@ -198,7 +203,7 @@ function StoragePage() {
 
     if (file.size > maxUploadBytes) {
       toast.error(
-        `Tài liệu vượt quá hạn mức ${storageQuotaGb} GB của gói hiện tại. Vui lòng nâng cấp hoặc thêm gói lưu trữ.`
+        `Tài liệu vượt quá hạn mức ${storageQuotaGb} GB của gói hiện tại. Vui lòng nâng cấp dung lượng.`
       )
       return
     }
@@ -416,7 +421,7 @@ function StoragePage() {
         setQuotaNotice({
           message:
             quotaCheck.reason ||
-            'Đang chạy ở chế độ miễn phí cơ bản do hết Credit gói chính trong kỳ.',
+            'Đang chạy ở chế độ miễn phí cơ bản do hết hạn mức gói chính trong kỳ.',
           suggestAddon: true,
           isFallback: true,
         })
@@ -449,8 +454,6 @@ function StoragePage() {
           modeUsed: effectiveMode,
           sourceUsed:
             quotaCheck.source === 'free_fallback' ? 'free_fallback' : 'paid_plan',
-          creditsCharged:
-            quotaCheck.source === 'paid_plan' ? quotaCheck.requiredCredits : 0,
         },
       ])
     } catch (error: any) {
@@ -552,10 +555,6 @@ function StoragePage() {
     }
   }
 
-  const remainingCredits = Number(
-    subscription?.aiCreditsRemaining ?? subscription?.aiCreditsMonthly ?? 0
-  )
-
   return (
     <>
       <Header fixed>
@@ -580,11 +579,16 @@ function StoragePage() {
           </div>
 
           <div className='flex flex-wrap items-center gap-2 sm:gap-3'>
-            <span className='rounded-full bg-purple-100 px-3 py-1.5 text-xs font-medium text-purple-700 dark:bg-purple-950 dark:text-purple-300'>
-              Quota AI: {remainingCredits.toLocaleString('vi-VN')} Credit · Kho{' '}
-              {storageQuotaGb} GB
-            </span>
-            <label className='flex cursor-pointer items-center gap-2 rounded-md border border-purple-600/40 bg-background px-4 py-2 text-sm font-medium text-foreground shadow-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'>
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() => navigate({ to: '/pricing' as any })}
+              className='h-9 gap-1.5 border-purple-600/40 bg-background px-3.5 text-sm font-medium text-foreground shadow-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+            >
+              <HardDrive className='size-4' />
+              <span>Nâng Cấp Dung Lượng</span>
+            </Button>
+            <label className='flex h-9 cursor-pointer items-center gap-2 rounded-md border border-purple-600/40 bg-background px-4 text-sm font-medium text-foreground shadow-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'>
               {uploading ? <Loader2 className='size-4 animate-spin' /> : null}
               {uploading
                 ? `Đang tải lên (${progress}%)...`
@@ -822,7 +826,7 @@ function StoragePage() {
               </p>
             )}
 
-            {/* Bộ chọn chế độ model (Tiết kiệm / Cân bằng / Chuyên sâu) */}
+            {/* Bộ chọn chế độ model (Nhanh / Cân bằng / Chuyên sâu) */}
             <div className='mb-3 flex flex-wrap items-center gap-1.5'>
               <span className='mr-1 text-[11px] font-semibold text-muted-foreground'>
                 Chế độ AI:
@@ -841,7 +845,7 @@ function StoragePage() {
                     }`}
                     title={m.description}
                   >
-                    {m.name} · {m.baseCredits} Credit
+                    {MODE_SHORT_LABELS[m.id]}
                   </button>
                 )
               })}
@@ -922,7 +926,7 @@ function StoragePage() {
                       <span className='text-muted-foreground'>
                         {chat.sourceUsed === 'free_fallback'
                           ? 'Chế độ miễn phí cơ bản'
-                          : `${getAiModeConfig(chat.modeUsed || 'balanced').name} · -${chat.creditsCharged || 0} Credit`}
+                          : `Chế độ ${MODE_SHORT_LABELS[chat.modeUsed || 'balanced']}`}
                       </span>
 
                       <div className='flex flex-wrap items-center gap-1.5'>
