@@ -129,10 +129,7 @@ function StoragePage() {
   const maxUploadBytes = Math.max(1, storageQuotaGb) * 1024 * 1024 * 1024
 
   const getOpenRouterApiKey = () => {
-    return (
-      (import.meta.env.VITE_OPENROUTER_API_KEY || '').trim() ||
-      (import.meta.env.VITE_OPENAI_API_KEY || '').trim()
-    )
+    return (import.meta.env.VITE_OPENROUTER_API_KEY || '').trim()
   }
 
   // Lấy danh sách tài liệu RIÊNG BIỆT theo UID của từng user
@@ -264,7 +261,10 @@ function StoragePage() {
   ): Promise<string> => {
     const apiKey = getOpenRouterApiKey()
     if (!apiKey) {
-      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages. Vui lòng thêm biến môi trường và build lại ứng dụng.'
+      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages. Vui lòng thêm biến môi trường (dạng sk-or-...) và build lại ứng dụng.'
+    }
+    if (!apiKey.startsWith('sk-or-')) {
+      return '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter (cần bắt đầu bằng "sk-or-"). Vui lòng kiểm tra lại biến môi trường trên Cloudflare Pages.'
     }
 
     let extractedText = ''
@@ -385,7 +385,11 @@ function StoragePage() {
     setAnalyzing(true)
 
     try {
-      const quotaCheck = await checkAiQuotaForMode(currentUser.uid, selectedMode, 1)
+      const quotaCheck = await checkAiQuotaForMode(
+        currentUser.uid,
+        selectedMode,
+        1
+      )
 
       if (!quotaCheck.allowed) {
         setQuotaNotice({
@@ -981,27 +985,27 @@ function StoragePage() {
               )}
             </div>
 
-            {/* Form nhập câu hỏi & nút gửi không tràn trên smartphone */}
+            {/* Form nhập câu hỏi & nút Gửi cân bằng trên mọi màn hình */}
             {selectedFile && (
               <form
                 onSubmit={handleSendPrompt}
-                className='mt-auto flex w-full flex-col gap-2 sm:flex-row sm:items-center'
+                className='mt-auto flex w-full items-center gap-2'
               >
                 <input
                   type='text'
-                  placeholder='Nhập câu hỏi hoặc yêu cầu AI phân tích sâu hơn về tài liệu này...'
+                  placeholder='Nhập câu hỏi cho AI về tài liệu này...'
                   value={userPrompt}
                   onChange={(e) => setUserPrompt(e.target.value)}
-                  className='h-10 w-full min-w-0 flex-1 rounded-md border border-input bg-background px-3.5 text-sm focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-hidden'
+                  className='h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3.5 text-sm focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-hidden'
                 />
                 <Button
                   type='submit'
                   variant='outline'
-                  className='h-10 w-full shrink-0 gap-2 border-purple-600/40 bg-background px-5 font-medium text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white sm:w-auto'
+                  className='h-10 shrink-0 gap-1.5 border-purple-600/40 bg-background px-4 text-sm font-medium text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
                   disabled={analyzing}
                 >
-                  <Send size={16} />
-                  <span>Gửi yêu cầu</span>
+                  <Send size={15} />
+                  <span>Gửi</span>
                 </Button>
               </form>
             )}
