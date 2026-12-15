@@ -78,7 +78,7 @@ type CallMode = 'audio' | 'video' | null
 const STORAGE_SOFT_LIMIT_BYTES = 300 * 1024 * 1024 // 300MB cảnh báo thuê bao dung lượng, vẫn cho dùng tiếp
 const MAX_IMAGES_PER_BATCH = 50
 const MAX_VIDEOS_PER_BATCH = 2
-const STORAGE_PLAN_URL = '/settings'
+const STORAGE_PLAN_URL = '/pricing'
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -91,9 +91,11 @@ const RTC_CONFIG: RTCConfiguration = {
 }
 
 const getRealName = (data: any) => {
-  const raw = data?.nickname || data?.displayName || data?.fullName || data?.name
+  const raw =
+    data?.nickname || data?.displayName || data?.fullName || data?.name
   if (raw && typeof raw === 'string' && raw.trim()) return raw.trim()
-  if (data?.email && typeof data.email === 'string') return data.email.split('@')[0]
+  if (data?.email && typeof data.email === 'string')
+    return data.email.split('@')[0]
   return 'Thành viên'
 }
 
@@ -103,9 +105,13 @@ const getRealAvatar = (data: any) => {
 
 export function Chats() {
   const [search, setSearch] = useState('')
-  const [selectedUser, setSelectedUser] = useState<ExtendedChatUser | null>(null)
-  const [mobileSelectedUser, setMobileSelectedUser] = useState<ExtendedChatUser | null>(null)
-  const [createConversationDialogOpened, setCreateConversationDialog] = useState(false)
+  const [selectedUser, setSelectedUser] = useState<ExtendedChatUser | null>(
+    null
+  )
+  const [mobileSelectedUser, setMobileSelectedUser] =
+    useState<ExtendedChatUser | null>(null)
+  const [createConversationDialogOpened, setCreateConversationDialog] =
+    useState(false)
   const [showOptionsMenu, setShowOptionsMenu] = useState(false)
 
   const [conversations, setConversations] = useState<ExtendedChatUser[]>([])
@@ -119,11 +125,15 @@ export function Chats() {
 
   // Trạng thái gọi thoại / gọi video hai chiều ngay trong khung chat
   const [callMode, setCallMode] = useState<CallMode>(null)
+  const [callPeerName, setCallPeerName] = useState<string>('')
   const [callStatus, setCallStatus] = useState<string>('')
   const [callSeconds, setCallSeconds] = useState<number>(0)
   const [micEnabled, setMicEnabled] = useState<boolean>(true)
   const [camEnabled, setCamEnabled] = useState<boolean>(true)
-  const [incomingCall, setIncomingCall] = useState<IncomingCallData | null>(null)
+  const [hasRemoteVideo, setHasRemoteVideo] = useState<boolean>(false)
+  const [incomingCall, setIncomingCall] = useState<IncomingCallData | null>(
+    null
+  )
 
   const imageInputRef = useRef<HTMLInputElement>(null)
   const docInputRef = useRef<HTMLInputElement>(null)
@@ -132,6 +142,7 @@ export function Chats() {
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null)
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null)
   const localStreamRef = useRef<MediaStream | null>(null)
+  const remoteStreamRef = useRef<MediaStream | null>(null)
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null)
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([])
   const callDocIdRef = useRef<string | null>(null)
@@ -153,7 +164,8 @@ export function Chats() {
     stopRingTone()
     const triggerBeep = () => {
       try {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+        const AudioCtx =
+          window.AudioContext || (window as any).webkitAudioContext
         if (!AudioCtx) return
         const ctx = new AudioCtx()
         const osc = ctx.createOscillator()
@@ -185,13 +197,107 @@ export function Chats() {
       localStreamRef.current.getTracks().forEach((track) => track.stop())
       localStreamRef.current = null
     }
+    if (remoteStreamRef.current) {
+      remoteStreamRef.current.getTracks().forEach((track) => track.stop())
+      remoteStreamRef.current = null
+    }
     if (localVideoRef.current) localVideoRef.current.srcObject = null
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null
   }
 
+  const attachStreamsToElements = (mode: 'audio' | 'video') => {
+    if (localVideoRef.current && localStreamRef.current && mode === 'video') {
+      localVideoRef.current.srcObject = localStreamRef.current
+      localVideoRef.current.play().catch(() => {})
+    }
+    if (remoteStreamRef.current) {
+      if (remoteVideoRef.current && mode === 'video') {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current
+        remoteVideoRef.current.play().catch(() => {})
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current
+        remoteAudioRef.current.play().catch(() => {})
+      }
+    }
+  }
+
+  const endCall = async (notifyRemote = true) => {
+    stopRingTone()
+    cleanupCallListeners()
+
+    const activeRoomId = callDocIdRef.current
+    callDocIdRef.current = null
+
+    if (peerConnectionRef.current) {
+      peerConnectionRef.current.ontrack = null
+      peerConnectionRef.current.onicecandidate = null
+      peerConnectionRef.current.close()
+      peerConnectionRef.current = null
+    }
+
+    pendingCandidatesRef.current = []
+    stopMediaTracks()
+
+    setCallMode(null)
+    setCallPeerName('')
+    setCallStatus('')
+    setHasRemoteVideo(false)
+    setMicEnabled(true)
+    setCamEnabled(true)
+
+    if (notifyRemote && activeRoomId) {
+      try {
+        await setDoc(
+          doc(db, 'calls', activeRoomId),
+          { status: 'ended', updatedAt: serverTimestamp() },
+          { merge: true }
+        )
+      } catch {
+        // Bỏ qua nếu doc đã xóa
+      }
+    }
+  }
+
+  const rejectIncomingCall = async () => {
+    stopRingTone()
+    const target = incomingCall
+    setIncomingCall(null)
+    if (target?.roomId) {
+      try {
+        await setDoc(
+          doc(db, 'calls', target.roomId),
+          { status: 'rejected', updatedAt: serverTimestamp() },
+          { merge: true }
+        )
+      } catch {
+        // Bỏ qua
+      }
+    }
+  }
+
+  const toggleMic = () => {
+    if (!localStreamRef.current) return
+    const next = !micEnabled
+    localStreamRef.current.getAudioTracks().forEach((track) => {
+      track.enabled = next
+    })
+    setMicEnabled(next)
+  }
+
+  const toggleCam = () => {
+    if (!localStreamRef.current) return
+    const next = !camEnabled
+    localStreamRef.current.getVideoTracks().forEach((track) => {
+      track.enabled = next
+    })
+    setCamEnabled(next)
+  }
+
   const flushPendingCandidates = async (pc: RTCPeerConnection) => {
-    if (!pc.remoteDescription || pendingCandidatesRef.current.length === 0) return
+    if (!pc.remoteDescription || pendingCandidatesRef.current.length === 0)
+      return
     const queue = [...pendingCandidatesRef.current]
     pendingCandidatesRef.current = []
     for (const cand of queue) {
@@ -213,7 +319,9 @@ export function Chats() {
     })
   }
 
-  const getDeviceMediaStream = async (mode: 'audio' | 'video'): Promise<MediaStream> => {
+  const getDeviceMediaStream = async (
+    mode: 'audio' | 'video'
+  ): Promise<MediaStream> => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('Trình duyệt không hỗ trợ Camera/Micro.')
     }
@@ -228,8 +336,8 @@ export function Chats() {
           audio: audioConstraints,
           video: {
             facingMode: 'user',
-            width: { ideal: 1280, max: 1280 },
-            height: { ideal: 720, max: 720 },
+            width: { ideal: 960, max: 1280 },
+            height: { ideal: 540, max: 720 },
             frameRate: { ideal: 24, max: 30 },
           },
         })
@@ -250,7 +358,10 @@ export function Chats() {
   useEffect(() => {
     if (!showOptionsMenu) return
     const handleClickOutside = (e: MouseEvent) => {
-      if (optionsMenuRef.current && !optionsMenuRef.current.contains(e.target as Node)) {
+      if (
+        optionsMenuRef.current &&
+        !optionsMenuRef.current.contains(e.target as Node)
+      ) {
         setShowOptionsMenu(false)
       }
     }
@@ -319,6 +430,13 @@ export function Chats() {
     return () => clearInterval(timer)
   }, [callMode])
 
+  // Gắn lại stream vào video/audio khi render khung gọi trên mọi thiết bị
+  useEffect(() => {
+    if (callMode) {
+      attachStreamsToElements(callMode)
+    }
+  }, [callMode, hasRemoteVideo])
+
   const formatDuration = (sec: number) => {
     const mins = Math.floor(sec / 60)
     const rem = sec % 60
@@ -331,7 +449,10 @@ export function Chats() {
 
     let addedIds: string[] = []
     let convDocsCache: Array<{ id: string; data: any }> = []
-    const profileMap: Record<string, { name: string; avatar: string; username: string }> = {}
+    const profileMap: Record<
+      string,
+      { name: string; avatar: string; username: string }
+    > = {}
 
     const syncProfile = async (uid: string, fallbackData?: any) => {
       if (profileMap[uid]) return profileMap[uid]
@@ -374,8 +495,12 @@ export function Chats() {
 
       for (const cDoc of convDocsCache) {
         const cData = cDoc.data
-        const participants: string[] = Array.isArray(cData.participants) ? cData.participants : []
-        const otherUid = participants.find((id) => id && id !== currentUser.uid)
+        const participants: string[] = Array.isArray(cData.participants)
+          ? cData.participants
+          : []
+        const otherUid = participants.find(
+          (id) => id && id !== currentUser.uid
+        )
         if (!otherUid) continue
 
         const hasActivity = Boolean(cData.lastMessage || cData.lastSenderId)
@@ -385,8 +510,11 @@ export function Chats() {
           convPartnerIds.push(otherUid)
         }
 
-        const lastMsgAt: Date | undefined = cData.updatedAt?.toDate ? cData.updatedAt.toDate() : undefined
-        const lastReadByMe: Date | undefined = cData.lastRead?.[currentUser.uid]?.toDate
+        const lastMsgAt: Date | undefined = cData.updatedAt?.toDate
+          ? cData.updatedAt.toDate()
+          : undefined
+        const lastReadByMe: Date | undefined = cData.lastRead?.[currentUser.uid]
+          ?.toDate
           ? cData.lastRead[currentUser.uid].toDate()
           : undefined
 
@@ -408,19 +536,23 @@ export function Chats() {
         }
       }
 
-      const targetUids = Array.from(new Set([...addedIds, ...convPartnerIds])).filter(
-        (id) => id && id !== currentUser.uid
-      )
+      const targetUids = Array.from(
+        new Set([...addedIds, ...convPartnerIds])
+      ).filter((id) => id && id !== currentUser.uid)
 
       await Promise.all(
-        targetUids.map((uid) => syncProfile(uid, metaByOtherUid[uid]?.fallbackProfile))
+        targetUids.map((uid) =>
+          syncProfile(uid, metaByOtherUid[uid]?.fallbackProfile)
+        )
       )
 
       const uniqueList: ExtendedChatUser[] = targetUids.map((uid) => {
         const prof = profileMap[uid]
         const meta = metaByOtherUid[uid]
-        const finalName = prof?.name || getRealName(meta?.fallbackProfile) || 'Thành viên'
-        const finalAvatar = prof?.avatar || getRealAvatar(meta?.fallbackProfile) || ''
+        const finalName =
+          prof?.name || getRealName(meta?.fallbackProfile) || 'Thành viên'
+        const finalAvatar =
+          prof?.avatar || getRealAvatar(meta?.fallbackProfile) || ''
 
         return {
           id: uid,
@@ -445,21 +577,28 @@ export function Chats() {
       setConversations(uniqueList)
     }
 
-    const unsubMyUser = onSnapshot(doc(db, 'users', currentUser.uid), async (mySnap) => {
-      const myData = mySnap.exists() ? (mySnap.data() as any) : {}
-      setUsedStorageBytes(Number(myData.usedStorageBytes || 0))
+    const unsubMyUser = onSnapshot(
+      doc(db, 'users', currentUser.uid),
+      async (mySnap) => {
+        const myData = mySnap.exists() ? (mySnap.data() as any) : {}
+        setUsedStorageBytes(Number(myData.usedStorageBytes || 0))
 
-      const rawAdded: string[] = Array.isArray(myData.friends)
-        ? myData.friends
-        : Array.isArray(myData.addedUsers)
-          ? myData.addedUsers
-          : []
+        const rawAdded: string[] = Array.isArray(myData.friends)
+          ? myData.friends
+          : Array.isArray(myData.addedUsers)
+            ? myData.addedUsers
+            : []
 
-      addedIds = Array.from(
-        new Set(rawAdded.filter((id) => typeof id === 'string' && id.trim() && id !== currentUser.uid))
-      )
-      await rebuildInboxList()
-    })
+        addedIds = Array.from(
+          new Set(
+            rawAdded.filter(
+              (id) => typeof id === 'string' && id.trim() && id !== currentUser.uid
+            )
+          )
+        )
+        await rebuildInboxList()
+      }
+    )
 
     const qConvs = query(
       collection(db, 'conversations'),
@@ -477,7 +616,7 @@ export function Chats() {
     }
   }, [currentUser?.uid, selectedUser?.id])
 
-  // Lắng nghe cuộc gọi đến hai chiều + thông báo chuông / đẩy cho currentUser
+  // Lắng nghe cuộc gọi đến hai chiều + thông báo chuông cho currentUser
   useEffect(() => {
     if (!currentUser?.uid) return
 
@@ -580,9 +719,14 @@ export function Chats() {
       const msgs = snapshot.docs.map((docSnap) => {
         const data = docSnap.data()
         return {
-          sender: data.senderId === currentUser.uid ? 'You' : (data.sender || selectedUser.fullName),
+          sender:
+            data.senderId === currentUser.uid
+              ? 'You'
+              : data.sender || selectedUser.fullName,
           message: data.message,
-          timestamp: data.timestamp?.toDate ? data.timestamp.toDate() : new Date(),
+          timestamp: data.timestamp?.toDate
+            ? data.timestamp.toDate()
+            : new Date(),
         } as Convo
       })
       setRealtimeMessages(msgs)
@@ -612,7 +756,10 @@ export function Chats() {
           participants: [currentUser.uid, selectedUser.id],
           participantProfiles: {
             [currentUser.uid]: { name: myName, avatar: myAvatar },
-            [selectedUser.id]: { name: selectedUser.fullName, avatar: selectedUser.profile || '' },
+            [selectedUser.id]: {
+              name: selectedUser.fullName,
+              avatar: selectedUser.profile || '',
+            },
           },
           otherName: selectedUser.fullName,
           otherAvatar: selectedUser.profile || '',
@@ -637,8 +784,10 @@ export function Chats() {
     })
   }
 
-// Cộng dung lượng sau khi upload; luôn hiển thị cảnh báo thuê bao dung lượng (mốc 300MB) nhưng vẫn cho dùng tiếp
-  const recordStorageAfterUpload = async (fileBytes: number, customNotice?: string) => {
+  const recordStorageAfterUpload = async (
+    fileBytes: number,
+    customNotice?: string
+  ) => {
     if (!currentUser?.uid) return
     const nextTotal = usedStorageBytes + fileBytes
     const usedMb = (nextTotal / (1024 * 1024)).toFixed(1)
@@ -692,7 +841,10 @@ export function Chats() {
     try {
       let totalBatchBytes = 0
       for (const file of selectedBatch) {
-        const storageRef = ref(storage, `chat_images/${currentUser.uid}/${Date.now()}_${file.name}`)
+        const storageRef = ref(
+          storage,
+          `chat_images/${currentUser.uid}/${Date.now()}_${file.name}`
+        )
         await uploadBytes(storageRef, file)
         const downloadURL = await getDownloadURL(storageRef)
         totalBatchBytes += file.size
@@ -726,8 +878,13 @@ export function Chats() {
     try {
       let totalBatchBytes = 0
       for (const file of selectedBatch) {
-        const folder = file.type.startsWith('video/') ? 'chat_videos' : 'chat_docs'
-        const storageRef = ref(storage, `${folder}/${currentUser.uid}/${Date.now()}_${file.name}`)
+        const folder = file.type.startsWith('video/')
+          ? 'chat_videos'
+          : 'chat_docs'
+        const storageRef = ref(
+          storage,
+          `${folder}/${currentUser.uid}/${Date.now()}_${file.name}`
+        )
         await uploadBytes(storageRef, file)
         const downloadURL = await getDownloadURL(storageRef)
         totalBatchBytes += file.size
@@ -742,7 +899,16 @@ export function Chats() {
     }
   }
 
-  const attachRemoteStream = (stream: MediaStream, mode: 'audio' | 'video') => {
+  const attachRemoteStream = (
+    stream: MediaStream,
+    mode: 'audio' | 'video'
+  ) => {
+    remoteStreamRef.current = stream
+    const hasVid =
+      mode === 'video' &&
+      stream.getVideoTracks().some((t) => t.readyState === 'live')
+    setHasRemoteVideo(hasVid || mode === 'video')
+
     if (mode === 'video' && remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = stream
       remoteVideoRef.current.play().catch(() => {})
@@ -753,15 +919,7 @@ export function Chats() {
     }
   }
 
-  // Gắn lại stream vào video element khi chuyển sang toàn màn hình video call trên mọi thiết bị
-  useEffect(() => {
-    if (callMode === 'video' && localStreamRef.current && localVideoRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current
-      localVideoRef.current.play().catch(() => {})
-    }
-  }, [callMode])
-
-  // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling
+  // Phía gọi khởi tạo cuộc gọi WebRTC + Firestore signaling đồng bộ mọi thiết bị
   const startCall = async (mode: 'audio' | 'video') => {
     if (!selectedUser?.id || !currentUser?.uid) return
 
@@ -769,21 +927,18 @@ export function Chats() {
       cleanupCallListeners()
       stopMediaTracks()
       pendingCandidatesRef.current = []
+      setHasRemoteVideo(false)
 
       const stream = await getDeviceMediaStream(mode)
       localStreamRef.current = stream
 
       setCallMode(mode)
+      setCallPeerName(selectedUser.fullName)
       setCallStatus('Đang kết nối thiết bị...')
       setMicEnabled(stream.getAudioTracks().length > 0)
       setCamEnabled(mode === 'video' && stream.getVideoTracks().length > 0)
 
-      setTimeout(() => {
-        if (localVideoRef.current && mode === 'video') {
-          localVideoRef.current.srcObject = stream
-          localVideoRef.current.play().catch(() => {})
-        }
-      }, 0)
+      setTimeout(() => attachStreamsToElements(mode), 50)
 
       const pc = new RTCPeerConnection(RTC_CONFIG)
       peerConnectionRef.current = pc
@@ -791,10 +946,10 @@ export function Chats() {
       tunePeerConnectionSmoothness(pc)
 
       pc.ontrack = (event) => {
-        if (event.streams[0]) {
-          attachRemoteStream(event.streams[0], mode)
-          setCallStatus('Đã kết nối')
-        }
+        const incomingStream =
+          event.streams[0] || new MediaStream([event.track])
+        attachRemoteStream(incomingStream, mode)
+        setCallStatus('Đã kết nối')
       }
 
       const callRoomId = getRoomId(currentUser.uid, selectedUser.id)
@@ -830,13 +985,17 @@ export function Chats() {
         updatedAt: serverTimestamp(),
       })
 
-      setCallStatus(mode === 'video' ? 'Đang gọi video...' : 'Đang gọi thoại...')
+      setCallStatus(
+        mode === 'video' ? 'Đang gọi video...' : 'Đang gọi thoại...'
+      )
 
       const unsubDoc = onSnapshot(callDocRef, async (snap) => {
         const data = snap.data()
         if (!data) return
         if (data.answer && !pc.currentRemoteDescription) {
-          await pc.setRemoteDescription(new RTCSessionDescription(data.answer))
+          await pc.setRemoteDescription(
+            new RTCSessionDescription(data.answer)
+          )
           tunePeerConnectionSmoothness(pc)
           await flushPendingCandidates(pc)
           setCallStatus('Đã kết nối')
@@ -846,24 +1005,29 @@ export function Chats() {
         }
       })
 
-      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), async (snap) => {
-        for (const change of snap.docChanges()) {
-          if (change.type === 'added') {
-            const cData = change.doc.data()
-            if (cData.from !== currentUser.uid && cData.candidate) {
-              if (pc.remoteDescription) {
-                try {
-                  await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
-                } catch {
-                  // Bỏ qua
+      const unsubCand = onSnapshot(
+        collection(callDocRef, 'candidates'),
+        async (snap) => {
+          for (const change of snap.docChanges()) {
+            if (change.type === 'added') {
+              const cData = change.doc.data()
+              if (cData.from !== currentUser.uid && cData.candidate) {
+                if (pc.remoteDescription) {
+                  try {
+                    await pc.addIceCandidate(
+                      new RTCIceCandidate(cData.candidate)
+                    )
+                  } catch {
+                    // Bỏ qua
+                  }
+                } else {
+                  pendingCandidatesRef.current.push(cData.candidate)
                 }
-              } else {
-                pendingCandidatesRef.current.push(cData.candidate)
               }
             }
           }
         }
-      })
+      )
 
       callUnsubsRef.current = [unsubDoc, unsubCand]
     } catch (err: any) {
@@ -871,7 +1035,9 @@ export function Chats() {
       cleanupCallListeners()
       stopMediaTracks()
       setCallMode(null)
+      setCallPeerName('')
       setCallStatus('')
+      setHasRemoteVideo(false)
       alert(
         err?.name === 'NotAllowedError'
           ? 'Thiết bị chưa cấp quyền Camera/Micro. Hãy cho phép quyền trong cài đặt trình duyệt rồi thử lại.'
@@ -880,7 +1046,7 @@ export function Chats() {
     }
   }
 
-  // Phía nhận nghe máy ngay trong khung chat (hỗ trợ iPad, iPhone, Android, Laptop)
+  // Phía nhận nghe máy hai chiều trên mọi thiết bị (iPhone, iPad, Android, Laptop)
   const acceptIncomingCall = async () => {
     if (!incomingCall || !currentUser?.uid) return
 
@@ -903,21 +1069,20 @@ export function Chats() {
       cleanupCallListeners()
       stopMediaTracks()
       pendingCandidatesRef.current = []
+      setHasRemoteVideo(false)
 
       const stream = await getDeviceMediaStream(activeCall.mode)
       localStreamRef.current = stream
 
       setCallMode(activeCall.mode)
+      setCallPeerName(activeCall.callerName)
       setCallStatus('Đang kết nối...')
       setMicEnabled(stream.getAudioTracks().length > 0)
-      setCamEnabled(activeCall.mode === 'video' && stream.getVideoTracks().length > 0)
+      setCamEnabled(
+        activeCall.mode === 'video' && stream.getVideoTracks().length > 0
+      )
 
-      setTimeout(() => {
-        if (localVideoRef.current && activeCall.mode === 'video') {
-          localVideoRef.current.srcObject = stream
-          localVideoRef.current.play().catch(() => {})
-        }
-      }, 0)
+      setTimeout(() => attachStreamsToElements(activeCall.mode), 50)
 
       const pc = new RTCPeerConnection(RTC_CONFIG)
       peerConnectionRef.current = pc
@@ -925,10 +1090,10 @@ export function Chats() {
       tunePeerConnectionSmoothness(pc)
 
       pc.ontrack = (event) => {
-        if (event.streams[0]) {
-          attachRemoteStream(event.streams[0], activeCall.mode)
-          setCallStatus('Đã kết nối')
-        }
+        const incomingStream =
+          event.streams[0] || new MediaStream([event.track])
+        attachRemoteStream(incomingStream, activeCall.mode)
+        setCallStatus('Đã kết nối')
       }
 
       callDocIdRef.current = activeCall.roomId
@@ -943,762 +1108,796 @@ export function Chats() {
         }
       }
 
-      await pc.setRemoteDescription(new RTCSessionDescription(activeCall.offer))
-      const answer = await pc.createAnswer()
-      await pc.setLocalDescription(answer)
+      await pc.setRemoteDescription(
+        new RTCSessionDescription(activeCall.offer)
+      )
       tunePeerConnectionSmoothness(pc)
       await flushPendingCandidates(pc)
 
-      await updateDoc(callDocRef, {
-        status: 'connected',
-        answer: { type: answer.type, sdp: answer.sdp },
-        updatedAt: serverTimestamp(),
+      const answer = await pc.createAnswer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: activeCall.mode === 'video',
       })
+      await pc.setLocalDescription(answer)
+
+      await setDoc(
+        callDocRef,
+        {
+          answer: { type: answer.type, sdp: answer.sdp },
+          status: 'active',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      )
 
       setCallStatus('Đã kết nối')
 
       const unsubDoc = onSnapshot(callDocRef, (snap) => {
         const data = snap.data()
-        if (data?.status === 'ended') {
+        if (!data) return
+        if (data.status === 'ended' || data.status === 'rejected') {
           endCall(false)
         }
       })
 
-      const unsubCand = onSnapshot(collection(callDocRef, 'candidates'), async (snap) => {
-        for (const change of snap.docChanges()) {
-          if (change.type === 'added') {
-            const cData = change.doc.data()
-            if (cData.from !== currentUser.uid && cData.candidate) {
-              if (pc.remoteDescription) {
-                try {
-                  await pc.addIceCandidate(new RTCIceCandidate(cData.candidate))
-                } catch {
-                  // Bỏ qua
+      const unsubCand = onSnapshot(
+        collection(callDocRef, 'candidates'),
+        async (snap) => {
+          for (const change of snap.docChanges()) {
+            if (change.type === 'added') {
+              const cData = change.doc.data()
+              if (cData.from !== currentUser.uid && cData.candidate) {
+                if (pc.remoteDescription) {
+                  try {
+                    await pc.addIceCandidate(
+                      new RTCIceCandidate(cData.candidate)
+                    )
+                  } catch {
+                    // Bỏ qua
+                  }
+                } else {
+                  pendingCandidatesRef.current.push(cData.candidate)
                 }
-              } else {
-                pendingCandidatesRef.current.push(cData.candidate)
               }
             }
           }
         }
-      })
+      )
 
       callUnsubsRef.current = [unsubDoc, unsubCand]
     } catch (err: any) {
-      console.error('Lỗi nhận cuộc gọi:', err)
+      console.error('Lỗi khi nhận cuộc gọi:', err)
       cleanupCallListeners()
       stopMediaTracks()
       setCallMode(null)
+      setCallPeerName('')
       setCallStatus('')
+      setHasRemoteVideo(false)
       alert(
         err?.name === 'NotAllowedError'
-          ? 'Thiết bị chưa cấp quyền Camera/Micro để nghe máy. Vui lòng bật quyền Camera/Micro cho trình duyệt.'
-          : 'Không thể mở Camera/Micro trên thiết bị nhận.'
+          ? 'Thiết bị chưa cấp quyền Camera/Micro để nghe máy.'
+          : 'Không thể mở Camera/Micro khi nhận cuộc gọi.'
       )
     }
   }
 
-  const rejectIncomingCall = async () => {
-    stopRingTone()
-    if (!incomingCall) return
-    const roomId = incomingCall.roomId
-    setIncomingCall(null)
-    try {
-      await updateDoc(doc(db, 'calls', roomId), {
-        status: 'rejected',
-        updatedAt: serverTimestamp(),
-      })
-    } catch {
-      // Bỏ qua
-    }
-  }
+  const handleRemoveFriend = async () => {
+    if (!selectedUser?.id || !currentUser?.uid) return
+    setShowOptionsMenu(false)
+    const targetId = selectedUser.id
+    const targetName = selectedUser.fullName
 
-  const endCall = async (updateFirestore = true) => {
-    stopRingTone()
-    cleanupCallListeners()
-    stopMediaTracks()
-    pendingCandidatesRef.current = []
-    if (peerConnectionRef.current) {
-      peerConnectionRef.current.close()
-      peerConnectionRef.current = null
-    }
-    if (updateFirestore && callDocIdRef.current) {
-      try {
-        await updateDoc(doc(db, 'calls', callDocIdRef.current), {
-          status: 'ended',
-          updatedAt: serverTimestamp(),
-        })
-      } catch {
-        // Bỏ qua nếu doc không tồn tại
-      }
-    }
-    callDocIdRef.current = null
-    setCallMode(null)
-    setCallStatus('')
-  }
-
-  const toggleMic = () => {
-    if (!localStreamRef.current) return
-    const next = !micEnabled
-    localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next))
-    setMicEnabled(next)
-  }
-
-  const toggleCam = () => {
-    if (!localStreamRef.current) return
-    const next = !camEnabled
-    localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next))
-    setCamEnabled(next)
-  }
-
-  // Xóa tài khoản khỏi danh sách của người dùng hiện tại
-  const handleRemoveUserFromList = async (targetUid: string) => {
-    if (!currentUser?.uid || !targetUid) return
     try {
       await setDoc(
         doc(db, 'users', currentUser.uid),
         {
-          friends: arrayRemove(targetUid),
-          addedUsers: arrayRemove(targetUid),
+          friends: arrayRemove(targetId),
+          addedUsers: arrayRemove(targetId),
         },
         { merge: true }
       )
-      setConversations((prev) => prev.filter((u) => u.id !== targetUid))
-      if (selectedUser?.id === targetUid) {
+      setConversations((prev) => prev.filter((item) => item.id !== targetId))
+      if (selectedUser.id === targetId) {
         setSelectedUser(null)
         setMobileSelectedUser(null)
       }
-    } catch (err) {
-      console.error('Lỗi xóa tài khoản khỏi danh sách:', err)
+      alert(`Đã xóa ${targetName} khỏi danh sách trò chuyện của bạn.`)
+    } catch (error) {
+      console.error('Lỗi xóa khỏi danh sách:', error)
+      alert('Không thể xóa người này khỏi danh sách.')
     }
   }
 
   const handleClearHistory = async () => {
     if (!selectedUser?.id || !currentUser?.uid) return
+    setShowOptionsMenu(false)
     const chatId = getRoomId(currentUser.uid, selectedUser.id)
     try {
-      const snap = await getDocs(collection(db, 'conversations', chatId, 'messages'))
-      await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)))
-      await updateDoc(doc(db, 'conversations', chatId), {
-        lastMessage: '',
-        updatedAt: serverTimestamp(),
-      })
+      const msgSnap = await getDocs(
+        collection(db, 'conversations', chatId, 'messages')
+      )
+      await Promise.all(msgSnap.docs.map((d) => deleteDoc(d.ref)))
+      await setDoc(
+        doc(db, 'conversations', chatId),
+        { lastMessage: '', lastSenderId: '' },
+        { merge: true }
+      )
       setRealtimeMessages([])
-    } catch (err) {
-      console.error('Lỗi xóa lịch sử:', err)
-    } finally {
-      setShowOptionsMenu(false)
+      alert('Đã xóa lịch sử trò chuyện.')
+    } catch (error) {
+      console.error('Lỗi xóa lịch sử:', error)
+      alert('Không thể xóa lịch sử lúc này.')
     }
   }
 
-  const filteredChatList = conversations.filter(({ fullName }) =>
-    fullName?.toLowerCase().includes(search.trim().toLowerCase())
+  const handleDeleteAccountData = async () => {
+    if (!currentUser?.uid) return
+    setShowOptionsMenu(false)
+    const ok = window.confirm(
+      'Cảnh báo: Thao tác này sẽ xóa toàn bộ danh sách kết nối và dữ liệu hồ sơ trò chuyện của bạn trên hệ thống. Bạn có chắc chắn không?'
+    )
+    if (!ok) return
+
+    try {
+      await deleteDoc(doc(db, 'users', currentUser.uid))
+      setConversations([])
+      setSelectedUser(null)
+      setMobileSelectedUser(null)
+      setRealtimeMessages([])
+      alert('Đã xóa dữ liệu tài khoản trên hệ thống.')
+    } catch (error) {
+      console.error('Lỗi xóa dữ liệu tài khoản:', error)
+      alert('Không thể xóa dữ liệu tài khoản lúc này.')
+    }
+  }
+
+  const filteredConversationList = conversations.filter((u) =>
+    u.fullName.toLowerCase().includes(search.trim().toLowerCase())
   )
 
-  const groupedMessages = realtimeMessages.reduce((acc: Record<string, Convo[]>, obj) => {
-    try {
-      const key = format(new Date(obj.timestamp), 'd MMM, yyyy')
-      if (!acc[key]) acc[key] = []
-      acc[key].push(obj)
-    } catch {
-      // Bỏ qua lỗi định dạng ngày
+  const renderMessageBody = (rawText: string) => {
+    const imgMatch = rawText.match(/^\[Hình ảnh\]:\s*(https?:\/\/\S+)$/)
+    if (imgMatch) {
+      return (
+        <a
+          href={imgMatch[1]}
+          target='_blank'
+          rel='noopener noreferrer'
+          className='block'
+        >
+          <img
+            src={imgMatch[1]}
+            alt='Hình ảnh đính kèm'
+            className='max-h-64 max-w-full rounded-lg border object-contain'
+          />
+        </a>
+      )
     }
-    return acc
-  }, {})
 
-  const users = conversations.map(({ messages, ...user }) => user)
+    const docMatch = rawText.match(
+      /^\[Tài liệu\]:\s*(.+?)\s*-\s*(https?:\/\/\S+)$/
+    )
+    if (docMatch) {
+      return (
+        <a
+          href={docMatch[2]}
+          target='_blank'
+          rel='noopener noreferrer'
+          className='inline-flex items-center gap-1.5 underline underline-offset-2'
+        >
+          <Paperclip className='size-3.5 shrink-0' />
+          <span className='break-all'>{docMatch[1]}</span>
+        </a>
+      )
+    }
+
+    return <span>{rawText}</span>
+  }
+
+  const activePeerName =
+    callPeerName || selectedUser?.fullName || 'Thành viên'
+  const activePeerAvatar = selectedUser?.profile || ''
 
   return (
     <Fragment>
       <Header>
-        <Search className='me-auto' />
-        <ThemeSwitch />
-        <ConfigDrawer />
-        <ProfileDropdown />
+        <Search />
+        <div className='ms-auto flex items-center space-x-4'>
+          <ThemeSwitch />
+          <ConfigDrawer />
+          <ProfileDropdown />
+        </div>
       </Header>
 
       <Main fixed>
-        <section className='flex h-full gap-6'>
-          {/* Danh sách tài khoản đã thêm & đã tương tác */}
-          <div className='flex w-full flex-col gap-2 sm:w-56 lg:w-72 2xl:w-80'>
-            <div className='sticky top-0 z-10 -mx-4 bg-background px-4 pb-3 shadow-md sm:static sm:z-auto sm:mx-0 sm:p-0 sm:shadow-none'>
-              <div className='flex items-center justify-between py-2'>
-                <div className='flex gap-2'>
-                  <h1 className='text-2xl font-bold'>Inbox</h1>
-                  <MessagesSquare size={20} />
-                </div>
+        <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
 
-                <Button
-                  size='icon'
-                  variant='ghost'
-                  onClick={() => setCreateConversationDialog(true)}
-                  className='rounded-lg'
-                  title='Thêm / mở cuộc trò chuyện'
-                >
-                  <Edit size={24} className='stroke-muted-foreground' />
-                </Button>
-              </div>
-
-              <label
-                className={cn(
-                  'focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden',
-                  'flex h-10 w-full items-center space-x-0 rounded-md border border-border ps-2 pe-1'
-                )}
-              >
-                <SearchIcon size={15} className='me-2 stroke-slate-500' />
-                <span className='sr-only'>Search</span>
-                <input
-                  type='text'
-                  className='w-full flex-1 bg-inherit text-sm focus-visible:outline-hidden'
-                  placeholder='Search chat...'
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+        {/* Chuông / Thông báo cuộc gọi đến hai chiều trên mọi thiết bị */}
+        {incomingCall && (
+          <div className='fixed inset-x-3 top-16 z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl border border-purple-600/40 bg-card p-3.5 shadow-xl sm:inset-x-auto sm:right-6 sm:top-20'>
+            <div className='flex min-w-0 items-center gap-3'>
+              <Avatar className='size-11 shrink-0 border border-purple-500/30'>
+                <AvatarImage
+                  src={incomingCall.callerAvatar}
+                  alt={incomingCall.callerName}
                 />
-                {search && (
-                  <button
-                    type='button'
-                    onClick={() => setSearch('')}
-                    className='rounded p-1 text-muted-foreground hover:text-foreground'
-                    title='Xóa từ khóa tìm kiếm'
-                    aria-label='Xóa từ khóa tìm kiếm'
-                  >
-                    <X size={14} />
-                  </button>
-                )}
-              </label>
-            </div>
-
-            <ScrollArea className='-mx-3 h-full overflow-scroll p-3'>
-              {filteredChatList.length > 0 ? (
-                filteredChatList.map((chatUsr) => {
-                  const { id, profile, username, fullName, lastMessageText, hasUnread } = chatUsr
-                  const previewText = lastMessageText || chatUsr.title || 'Trực tuyến'
-
-                  return (
-                    <Fragment key={id}>
-                      <div
-                        className={cn(
-                          'group hover:bg-accent hover:text-accent-foreground relative',
-                          'flex w-full items-center justify-between rounded-md px-2 py-2 text-start text-sm',
-                          selectedUser?.id === id && 'sm:bg-muted'
-                        )}
-                      >
-                        <button
-                          type='button'
-                          className='flex min-w-0 flex-1 items-center gap-2.5 text-start'
-                          onClick={() => {
-                            const clearedUser = { ...chatUsr, hasUnread: false }
-                            setSelectedUser(clearedUser)
-                            setMobileSelectedUser(clearedUser)
-                            markAsRead(id)
-                          }}
-                        >
-                          <div className='relative shrink-0'>
-                            <Avatar className='border border-purple-200'>
-                              <AvatarImage src={profile} alt={username || fullName} />
-                              <AvatarFallback className='bg-purple-100 text-purple-700 font-semibold'>
-                                {getDisplayNameInitials(fullName) || 'U'}
-                              </AvatarFallback>
-                            </Avatar>
-                            {hasUnread && (
-                              <span className='absolute -top-0.5 -right-0.5 size-3 rounded-full bg-red-500 ring-2 ring-background' />
-                            )}
-                          </div>
-
-                          <div className='min-w-0 flex-1 overflow-hidden'>
-                            <span className={cn('block truncate', hasUnread ? 'font-bold' : 'font-medium')}>
-                              {fullName}
-                            </span>
-                            <span className='line-clamp-1 block truncate text-xs text-muted-foreground group-hover:text-accent-foreground/90'>
-                              {previewText}
-                            </span>
-                          </div>
-                        </button>
-
-                        <Button
-                          type='button'
-                          size='icon'
-                          variant='ghost'
-                          className='size-7 shrink-0 opacity-70 hover:opacity-100 hover:text-destructive'
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleRemoveUserFromList(id)
-                          }}
-                          title='Xóa tài khoản khỏi danh sách'
-                        >
-                          <UserMinus size={15} />
-                        </Button>
-                      </div>
-                      <Separator className='my-1' />
-                    </Fragment>
-                  )
-                })
-              ) : (
-                <p className='py-4 text-center text-xs text-muted-foreground'>
-                  Chưa có tài khoản nào trong danh sách.
+                <AvatarFallback>
+                  {getDisplayNameInitials(incomingCall.callerName)}
+                </AvatarFallback>
+              </Avatar>
+              <div className='min-w-0'>
+                <p className='flex items-center gap-1.5 text-sm font-semibold text-foreground'>
+                  <PhoneIncoming className='size-4 shrink-0 animate-bounce text-purple-600' />
+                  <span className='truncate'>{incomingCall.callerName}</span>
                 </p>
-              )}
-            </ScrollArea>
-          </div>
-
-          {/* Khung chat chính */}
-          {selectedUser ? (
-            <div
-              className={cn(
-                'absolute inset-0 start-full z-50 hidden w-full flex-1 flex-col border bg-background shadow-xs sm:static sm:z-auto sm:flex sm:rounded-md',
-                mobileSelectedUser && 'inset-s-0 flex'
-              )}
-            >
-              <div className='mb-1 flex flex-none justify-between bg-card p-4 shadow-lg sm:rounded-t-md'>
-                <div className='flex items-center gap-3'>
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    className='-ms-2 h-full sm:hidden'
-                    onClick={() => setMobileSelectedUser(null)}
-                  >
-                    <ArrowLeft className='rtl:rotate-180' />
-                  </Button>
-                  <div className='flex items-center gap-2 lg:gap-4'>
-                    <Avatar className='size-9 lg:size-11 border border-purple-200'>
-                      <AvatarImage src={selectedUser.profile} alt={selectedUser.username} />
-                      <AvatarFallback className='bg-purple-100 text-purple-700 font-bold'>
-                        {getDisplayNameInitials(selectedUser.fullName) || 'U'}
-                      </AvatarFallback>
-                    </Avatar>
-                    <div>
-                      <span className='block text-sm font-medium lg:text-base'>
-                        {selectedUser.fullName}
-                      </span>
-                      <span className='line-clamp-1 block max-w-32 text-xs text-muted-foreground lg:max-w-none lg:text-sm'>
-                        {selectedUser.title || 'Trực tuyến'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div ref={optionsMenuRef} className='-me-1 flex items-center gap-1 lg:gap-2 relative'>
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    className='inline-flex size-8 rounded-full lg:size-10'
-                    onClick={() => startCall('video')}
-                    title='Gọi video'
-                  >
-                    <Video size={20} className='stroke-muted-foreground lg:size-[22px]' />
-                  </Button>
-
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    className='inline-flex size-8 rounded-full lg:size-10'
-                    onClick={() => startCall('audio')}
-                    title='Gọi thoại'
-                  >
-                    <Phone size={20} className='stroke-muted-foreground lg:size-[22px]' />
-                  </Button>
-
-                  <Button
-                    size='icon'
-                    variant='ghost'
-                    className='h-10 rounded-md sm:h-8 sm:w-4 lg:h-10 lg:w-6'
-                    onClick={() => setShowOptionsMenu((prev) => !prev)}
-                    title='Cài đặt hội thoại'
-                  >
-                    <MoreVertical className='stroke-muted-foreground sm:size-5' />
-                  </Button>
-
-                  {showOptionsMenu && (
-                    <div className='absolute right-0 top-12 z-50 w-56 rounded-md border bg-popover p-1 text-popover-foreground shadow-md'>
-                      <button
-                        type='button'
-                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent'
-                        onClick={() => {
-                          alert(`Tài khoản: ${selectedUser.fullName}`)
-                          setShowOptionsMenu(false)
-                        }}
-                      >
-                        <UserCheck size={16} /> Thông tin người dùng
-                      </button>
-                      <button
-                        type='button'
-                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent'
-                        onClick={() => {
-                          handleRemoveUserFromList(selectedUser.id)
-                          setShowOptionsMenu(false)
-                        }}
-                      >
-                        <UserMinus size={16} /> Xóa khỏi danh sách
-                      </button>
-                      <button
-                        type='button'
-                        className='flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-destructive hover:bg-accent'
-                        onClick={handleClearHistory}
-                      >
-                        <Trash2 size={16} /> Xóa lịch sử trò chuyện
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Thông báo cuộc gọi đến hai chiều ngay trong khung chat */}
-              {incomingCall && !callMode && (
-                <div className='mx-4 mt-2 flex items-center justify-between rounded-lg border border-purple-400 bg-purple-950 p-3 text-white shadow-md'>
-                  <div className='flex items-center gap-2.5'>
-                    <PhoneIncoming size={18} className='animate-bounce text-purple-300' />
-                    <span className='text-sm font-medium'>
-                      {incomingCall.callerName} đang gọi {incomingCall.mode === 'video' ? 'video' : 'thoại'}...
-                    </span>
-                  </div>
-                  <div className='flex items-center gap-2'>
-                    <Button
-                      size='sm'
-                      onClick={acceptIncomingCall}
-                      className='bg-emerald-600 hover:bg-emerald-700 text-white'
-                    >
-                      Nghe máy
-                    </Button>
-                    <Button size='sm' variant='destructive' onClick={rejectIncomingCall}>
-                      Từ chối
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {/* Giao diện gọi thoại */}
-              {callMode === 'audio' && (
-                <div className='mx-4 mt-2 flex flex-col gap-3 rounded-lg border border-purple-300 bg-slate-950 p-4 text-white shadow-md'>
-                  <div className='flex items-center justify-between'>
-                    <div className='flex items-center gap-2'>
-                      <span className='size-2.5 rounded-full bg-red-500 animate-pulse' />
-                      <span className='text-sm font-semibold'>
-                        {selectedUser.fullName} — {callStatus} ({formatDuration(callSeconds)})
-                      </span>
-                    </div>
-                    <Button
-                      size='icon'
-                      variant='ghost'
-                      className='size-7 text-white hover:bg-white/10'
-                      onClick={() => endCall(true)}
-                    >
-                      <X size={16} />
-                    </Button>
-                  </div>
-
-                  <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
-
-                  <div className='flex items-center justify-center gap-3 pt-1'>
-                    <Button
-                      size='icon'
-                      variant='secondary'
-                      className='rounded-full'
-                      onClick={toggleMic}
-                      title={micEnabled ? 'Tắt mic' : 'Bật mic'}
-                    >
-                      {micEnabled ? <Mic size={18} /> : <MicOff size={18} className='text-red-500' />}
-                    </Button>
-
-                    <Button
-                      size='icon'
-                      variant='destructive'
-                      className='rounded-full'
-                      onClick={() => endCall(true)}
-                      title='Kết thúc cuộc gọi'
-                    >
-                      <PhoneOff size={18} />
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {/* Vùng hiển thị tin nhắn (tin nhắn mới trôi xuống dưới) */}
-              <div className='flex flex-1 flex-col gap-2 rounded-md px-4 pt-0 pb-4'>
-                <div className='flex size-full flex-1'>
-                  <div className='chat-text-container relative -me-4 flex flex-1 flex-col overflow-y-hidden'>
-                    <div className='chat-flex flex h-40 w-full grow flex-col justify-start gap-4 overflow-y-auto py-2 pe-4 pb-4'>
-                      {Object.keys(groupedMessages).map((dateKey) => (
-                        <Fragment key={dateKey}>
-                          <div className='my-2 text-center text-xs text-muted-foreground'>
-                            {dateKey}
-                          </div>
-                          {groupedMessages[dateKey].map((msg, index) => (
-                            <div
-                              key={`${msg.sender}-${msg.timestamp}-${index}`}
-                              className={cn(
-                                'chat-box max-w-72 px-3 py-2 wrap-break-word shadow-md',
-                                msg.sender === 'You'
-                                  ? 'self-end rounded-[16px_16px_0_16px] bg-[#6d28d9] text-white'
-                                  : 'self-start rounded-[16px_16px_16px_0] bg-blue-100 text-slate-900 dark:bg-sky-900 dark:text-sky-100'
-                              )}
-                            >
-                              {msg.message.startsWith('[Hình ảnh]:') ? (
-                                <a
-                                  href={msg.message.replace('[Hình ảnh]: ', '')}
-                                  target='_blank'
-                                  rel='noreferrer'
-                                >
-                                  <img
-                                    src={msg.message.replace('[Hình ảnh]: ', '')}
-                                    alt='Uploaded'
-                                    className='mt-1 max-h-40 rounded-md object-cover'
-                                  />
-                                </a>
-                              ) : msg.message.startsWith('[Tài liệu]:') ? (
-                                <a
-                                  href={msg.message.split(' - ')[1]}
-                                  target='_blank'
-                                  rel='noreferrer'
-                                  className='block text-xs font-semibold underline'
-                                >
-                                  {msg.message.split(' - ')[0]}
-                                </a>
-                              ) : (
-                                <span>{msg.message}</span>
-                              )}
-                              <span
-                                className={cn(
-                                  'mt-1 block text-xs font-light italic',
-                                  msg.sender === 'You'
-                                    ? 'text-end text-white/80'
-                                    : 'text-slate-500 dark:text-sky-300'
-                                )}
-                              >
-                                {msg.timestamp ? format(new Date(msg.timestamp), 'h:mm a') : ''}
-                              </span>
-                            </div>
-                          ))}
-                        </Fragment>
-                      ))}
-                      <div ref={messagesEndRef} />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Form nhập tin nhắn & gửi ảnh/tài liệu */}
-                <form onSubmit={handleSendMessage} className='flex w-full flex-none gap-2'>
-                  <input
-                    type='file'
-                    ref={imageInputRef}
-                    className='hidden'
-                    accept='image/*'
-                    multiple
-                    onChange={handleImageUpload}
-                  />
-                  <input
-                    type='file'
-                    ref={docInputRef}
-                    className='hidden'
-                    accept='.pdf,.doc,.docx,.txt,.zip,video/*'
-                    multiple
-                    onChange={handleDocUpload}
-                  />
-
-                  <div className='flex flex-1 items-center gap-2 rounded-md border border-input bg-card px-2 py-1 focus-within:ring-1 focus-within:ring-ring focus-within:outline-hidden lg:gap-4'>
-                    <div className='space-x-1'>
-                      <Button
-                        size='icon'
-                        type='button'
-                        variant='ghost'
-                        disabled={uploading}
-                        className='h-8 rounded-md'
-                        onClick={() => imageInputRef.current?.click()}
-                        title='Đính kèm ảnh (tối đa 50 ảnh/lần)'
-                      >
-                        <Plus size={20} className='stroke-muted-foreground' />
-                      </Button>
-
-                      <Button
-                        size='icon'
-                        type='button'
-                        variant='ghost'
-                        disabled={uploading}
-                        className='hidden h-8 rounded-md lg:inline-flex'
-                        onClick={() => imageInputRef.current?.click()}
-                        title='Gửi ảnh (tối đa 50 ảnh/lần)'
-                      >
-                        <ImagePlus size={20} className='stroke-muted-foreground' />
-                      </Button>
-
-                      <Button
-                        size='icon'
-                        type='button'
-                        variant='ghost'
-                        disabled={uploading}
-                        className='hidden h-8 rounded-md lg:inline-flex'
-                        onClick={() => docInputRef.current?.click()}
-                        title='Gửi tài liệu / video (tối đa 2 video/lần)'
-                      >
-                        <Paperclip size={20} className='stroke-muted-foreground' />
-                      </Button>
-                    </div>
-
-                    <label className='flex-1'>
-                      <span className='sr-only'>Chat Text Box</span>
-                      <input
-                        type='text'
-                        placeholder={uploading ? 'Đang tải tệp lên...' : 'Type your messages...'}
-                        value={inputMessage}
-                        onChange={(e) => setInputMessage(e.target.value)}
-                        className='h-8 w-full bg-inherit focus-visible:outline-hidden'
-                      />
-                    </label>
-
-                    <Button
-                      type='submit'
-                      variant='ghost'
-                      size='icon'
-                      className='hidden text-[#6d28d9] sm:inline-flex'
-                    >
-                      <Send size={20} />
-                    </Button>
-                  </div>
-
-                  <Button type='submit' className='h-full bg-[#6d28d9] text-white sm:hidden'>
-                    <Send size={18} /> Send
-                  </Button>
-                </form>
+                <p className='text-xs text-muted-foreground'>
+                  Đang gọi {incomingCall.mode === 'video' ? 'video' : 'thoại'}{' '}
+                  cho bạn...
+                </p>
               </div>
             </div>
-          ) : (
-            <div
-              className={cn(
-                'absolute inset-0 start-full z-50 hidden w-full flex-1 flex-col justify-center rounded-md border bg-card shadow-xs sm:static sm:z-auto sm:flex'
-              )}
-            >
-              <div className='flex flex-col items-center space-y-6'>
-                <div className='flex size-16 items-center justify-center rounded-full border-2 border-purple-300 bg-purple-50 text-[#6d28d9]'>
-                  <MessagesSquare className='size-8' />
-                </div>
-                <div className='space-y-2 text-center'>
-                  <h1 className='text-xl font-semibold'>Your messages</h1>
-                  <p className='text-sm text-muted-foreground'>
-                    Chọn một tài khoản trong danh sách để bắt đầu nhắn tin.
-                  </p>
-                </div>
-                <Button
-                  className='bg-[#6d28d9] text-white hover:bg-purple-800'
-                  onClick={() => setCreateConversationDialog(true)}
-                >
-                  Send message
-                </Button>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Thông báo nổi toàn màn hình khi có cuộc gọi / video call đến */}
-        {incomingCall && !callMode && (
-          <div className='fixed top-4 right-4 z-[60] flex max-w-sm items-center justify-between gap-3 rounded-xl border border-purple-400 bg-purple-950/95 p-3.5 text-white shadow-2xl'>
-            <div className='flex items-center gap-2.5 min-w-0'>
-              <PhoneIncoming size={18} className='shrink-0 animate-bounce text-purple-300' />
-              <span className='truncate text-sm font-medium'>
-                {incomingCall.callerName} đang gọi {incomingCall.mode === 'video' ? 'video' : 'thoại'}...
-              </span>
-            </div>
-            <div className='flex shrink-0 items-center gap-1.5'>
+            <div className='flex shrink-0 items-center gap-2'>
               <Button
                 size='sm'
                 onClick={acceptIncomingCall}
-                className='bg-emerald-600 hover:bg-emerald-700 text-white'
+                className='h-8 rounded-full bg-purple-600 px-3 text-xs text-white hover:bg-purple-700'
               >
                 Nghe máy
               </Button>
-              <Button size='sm' variant='destructive' onClick={rejectIncomingCall}>
+              <Button
+                size='sm'
+                variant='destructive'
+                onClick={rejectIncomingCall}
+                className='h-8 rounded-full px-3 text-xs'
+              >
                 Từ chối
               </Button>
             </div>
           </div>
         )}
 
-        {/* Màn hình gọi video toàn màn hình đồng bộ mọi thiết bị: cam người được gọi full, cam mình nhỏ 1 góc */}
-        {callMode === 'video' && (
-          <div className='fixed inset-0 z-50 flex h-dvh w-full overflow-hidden flex-col justify-between bg-slate-950 text-white'>
-            <audio ref={remoteAudioRef} autoPlay playsInline className='hidden' />
-
-            {/* Camera người được gọi / đối phương toàn màn hình */}
-            <video
-              ref={remoteVideoRef}
-              autoPlay
-              playsInline
-              className='h-full w-full object-cover'
-            />
-
-            {/* Thanh trạng thái trên cùng */}
-            <div className='pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent p-4'>
-              <div className='flex items-center gap-2.5'>
-                <span className='size-2.5 rounded-full bg-red-500 animate-pulse' />
-                <span className='text-sm font-semibold sm:text-base'>
-                  {selectedUser?.fullName || 'Cuộc gọi video'} — {callStatus} ({formatDuration(callSeconds)})
-                </span>
+        {/* Khung gọi thoại / gọi video cân đối, vừa mắt trên mọi thiết bị */}
+        {callMode && (
+          <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-6'>
+            <div className='flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-purple-500/30 bg-zinc-950 text-white shadow-2xl'>
+              {/* Thanh trạng thái cuộc gọi */}
+              <div className='flex items-center justify-between border-b border-white/10 px-4 py-2.5 text-xs sm:px-5 sm:text-sm'>
+                <div className='flex min-w-0 items-center gap-2'>
+                  <span className='inline-block size-2 shrink-0 rounded-full bg-emerald-400' />
+                  <span className='truncate font-semibold'>
+                    {activePeerName}
+                  </span>
+                  <span className='shrink-0 text-white/70'>
+                    · {callStatus} ({formatDuration(callSeconds)})
+                  </span>
+                </div>
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='ghost'
+                  onClick={() => endCall(true)}
+                  className='size-8 rounded-full text-white/80 hover:bg-white/10 hover:text-white'
+                  title='Đóng cuộc gọi'
+                >
+                  <X className='size-4' />
+                </Button>
               </div>
-            </div>
 
-            {/* Camera của mình thu nhỏ nằm 1 góc */}
-            <div className='fixed right-4 bottom-24 z-10 h-32 w-24 overflow-hidden rounded-xl border-2 border-purple-400 bg-slate-900 shadow-2xl sm:h-40 sm:w-28'>
-              <video
-                ref={localVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className='h-full w-full object-cover'
-              />
-            </div>
+              {/* Khu vực hiển thị hình ảnh/âm thanh */}
+              <div className='relative flex min-h-[300px] flex-1 items-center justify-center overflow-hidden bg-zinc-900 sm:min-h-[380px] lg:max-h-[62vh]'>
+                {callMode === 'video' ? (
+                  <>
+                    <video
+                      ref={remoteVideoRef}
+                      autoPlay
+                      playsInline
+                      className={cn(
+                        'max-h-[62vh] w-full object-contain',
+                        !hasRemoteVideo && 'hidden'
+                      )}
+                    />
 
-            {/* Cụm nút điều khiển cuộc gọi ở đáy màn hình */}
-            <div className='fixed inset-x-0 bottom-0 z-10 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 to-transparent p-5'>
-              <Button
-                size='icon'
-                variant='secondary'
-                className='size-12 rounded-full'
-                onClick={toggleMic}
-                title={micEnabled ? 'Tắt mic' : 'Bật mic'}
-              >
-                {micEnabled ? <Mic size={20} /> : <MicOff size={20} className='text-red-500' />}
-              </Button>
+                    {!hasRemoteVideo && (
+                      <div className='flex flex-col items-center gap-2.5 px-4 text-center'>
+                        <Avatar className='size-20 border-2 border-purple-400/50'>
+                          <AvatarImage
+                            src={activePeerAvatar}
+                            alt={activePeerName}
+                          />
+                          <AvatarFallback className='text-lg text-zinc-900'>
+                            {getDisplayNameInitials(activePeerName)}
+                          </AvatarFallback>
+                        </Avatar>
+                        <p className='text-sm font-medium text-white/90'>
+                          {activePeerName}
+                        </p>
+                        <p className='text-xs text-white/65'>{callStatus}</p>
+                      </div>
+                    )}
 
-              <Button
-                size='icon'
-                variant='secondary'
-                className='size-12 rounded-full'
-                onClick={toggleCam}
-                title={camEnabled ? 'Tắt camera' : 'Bật camera'}
-              >
-                {camEnabled ? (
-                  <Video size={20} />
+                    {/* Khung cam của mình nằm gọn góc dưới bên phải, không che mặt */}
+                    <div className='absolute right-3 bottom-3 h-24 w-32 overflow-hidden rounded-xl border border-white/25 bg-black shadow-lg sm:right-4 sm:bottom-4 sm:h-28 sm:w-40'>
+                      <video
+                        ref={localVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className={cn(
+                          'h-full w-full -scale-x-100 object-cover',
+                          !camEnabled && 'hidden'
+                        )}
+                      />
+                      {!camEnabled && (
+                        <div className='flex h-full w-full items-center justify-center text-[11px] text-white/70'>
+                          Cam đang tắt
+                        </div>
+                      )}
+                    </div>
+                  </>
                 ) : (
-                  <VideoOff size={20} className='text-red-500' />
+                  <div className='flex flex-col items-center gap-3 px-4 py-8 text-center'>
+                    <Avatar className='size-24 border-2 border-purple-400/50'>
+                      <AvatarImage
+                        src={activePeerAvatar}
+                        alt={activePeerName}
+                      />
+                      <AvatarFallback className='text-xl text-zinc-900'>
+                        {getDisplayNameInitials(activePeerName)}
+                      </AvatarFallback>
+                    </Avatar>
+                    <p className='text-lg font-semibold'>{activePeerName}</p>
+                    <p className='text-sm text-white/70'>
+                      {callStatus} · {formatDuration(callSeconds)}
+                    </p>
+                  </div>
                 )}
-              </Button>
+              </div>
 
-              <Button
-                size='icon'
-                variant='destructive'
-                className='size-12 rounded-full'
-                onClick={() => endCall(true)}
-                title='Kết thúc cuộc gọi'
-              >
-                <PhoneOff size={20} />
-              </Button>
+              {/* Cụm nút điều khiển cuộc gọi */}
+              <div className='flex items-center justify-center gap-3 border-t border-white/10 bg-zinc-950 px-4 py-3.5'>
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='secondary'
+                  onClick={toggleMic}
+                  className={cn(
+                    'size-11 rounded-full',
+                    !micEnabled &&
+                      'bg-amber-500 text-white hover:bg-amber-600'
+                  )}
+                  title={micEnabled ? 'Tắt micro' : 'Bật micro'}
+                >
+                  {micEnabled ? (
+                    <Mic className='size-5' />
+                  ) : (
+                    <MicOff className='size-5' />
+                  )}
+                </Button>
+
+                {callMode === 'video' && (
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='secondary'
+                    onClick={toggleCam}
+                    className={cn(
+                      'size-11 rounded-full',
+                      !camEnabled &&
+                        'bg-amber-500 text-white hover:bg-amber-600'
+                    )}
+                    title={camEnabled ? 'Tắt camera' : 'Bật camera'}
+                  >
+                    {camEnabled ? (
+                      <Video className='size-5' />
+                    ) : (
+                      <VideoOff className='size-5' />
+                    )}
+                  </Button>
+                )}
+
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='destructive'
+                  onClick={() => endCall(true)}
+                  className='size-11 rounded-full'
+                  title='Kết thúc cuộc gọi'
+                >
+                  <PhoneOff className='size-5' />
+                </Button>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Dialog cảnh báo thuê bao dung lượng lưu trữ (mốc 300MB) nhưng vẫn cho tiếp tục tải lên */}
+        <section className='flex h-full gap-6'>
+          {/* Cột danh sách hội thoại */}
+          <div
+            className={cn(
+              'flex w-full flex-col gap-2 sm:w-80 lg:w-96',
+              mobileSelectedUser && 'hidden sm:flex'
+            )}
+          >
+            <div className='sticky top-0 z-10 flex flex-col gap-3 rounded-md border border-purple-600/30 bg-background p-3 shadow-xs dark:border-purple-400/30'>
+              <div className='flex items-center justify-between'>
+                <div className='flex items-center gap-2'>
+                  <h1 className='text-2xl font-bold'>Tin nhắn</h1>
+                  <MessagesSquare className='size-5 text-purple-600' />
+                </div>
+
+                <Button
+                  size='icon'
+                  variant='outline'
+                  onClick={() => setCreateConversationDialog(true)}
+                  className='rounded-lg border-purple-600/35 transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                  title='Tìm & kết nối thành viên mới'
+                >
+                  <Edit className='size-4' />
+                </Button>
+              </div>
+
+              <label className='flex h-10 w-full items-center gap-2 rounded-md border border-input bg-background px-3 focus-within:ring-1 focus-within:ring-ring'>
+                <SearchIcon className='size-4 shrink-0 opacity-50' />
+                <input
+                  type='text'
+                  className='w-full bg-transparent text-sm placeholder:text-muted-foreground focus-visible:outline-hidden'
+                  placeholder='Tìm kiếm trong danh sách...'
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <ScrollArea className='-mx-1 h-full p-1'>
+              {filteredConversationList.length === 0 ? (
+                <div className='flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-purple-600/30 p-6 text-center'>
+                  <p className='text-sm text-muted-foreground'>
+                    Chưa có cuộc trò chuyện hoặc bạn bè nào. Hãy bấm nút viết
+                    tin nhắn để tìm và kết nối thành viên.
+                  </p>
+                  <Button
+                    type='button'
+                    onClick={() => setCreateConversationDialog(true)}
+                    className='gap-1.5 bg-purple-600 text-white hover:bg-purple-700'
+                  >
+                    <Plus className='size-4' />
+                    <span>Kết nối thành viên</span>
+                  </Button>
+                </div>
+              ) : (
+                filteredConversationList.map((chatUsr) => {
+                  const isSelected = selectedUser?.id === chatUsr.id
+                  const previewText = chatUsr.lastMessageText
+                    ? chatUsr.lastMessageText.startsWith('[Hình ảnh]:')
+                      ? 'Đã gửi một hình ảnh'
+                      : chatUsr.lastMessageText.startsWith('[Tài liệu]:')
+                        ? 'Đã gửi một tài liệu'
+                        : chatUsr.lastMessageText
+                    : 'Bắt đầu trò chuyện'
+
+                  return (
+                    <Fragment key={chatUsr.id}>
+                      <button
+                        type='button'
+                        onClick={() => {
+                          setSelectedUser(chatUsr)
+                          setMobileSelectedUser(chatUsr)
+                          setConversations((prev) =>
+                            prev.map((c) =>
+                              c.id === chatUsr.id
+                                ? { ...c, hasUnread: false }
+                                : c
+                            )
+                          )
+                          markAsRead(chatUsr.id)
+                        }}
+                        className={cn(
+                          'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2.5 text-start text-sm transition-colors hover:bg-accent/70',
+                          isSelected && 'bg-muted'
+                        )}
+                      >
+                        <div className='flex min-w-0 items-center gap-3'>
+                          <Avatar className='size-10 shrink-0'>
+                            <AvatarImage
+                              src={chatUsr.profile}
+                              alt={chatUsr.fullName}
+                            />
+                            <AvatarFallback>
+                              {getDisplayNameInitials(chatUsr.fullName)}
+                            </AvatarFallback>
+                          </Avatar>
+                          <div className='min-w-0'>
+                            <div className='flex items-center gap-2'>
+                              <span
+                                className={cn(
+                                  'truncate font-medium',
+                                  chatUsr.hasUnread &&
+                                    'font-bold text-purple-700 dark:text-purple-300'
+                                )}
+                              >
+                                {chatUsr.fullName}
+                              </span>
+                              {chatUsr.hasUnread && (
+                                <span className='inline-block size-2 shrink-0 rounded-full bg-purple-600' />
+                              )}
+                            </div>
+                            <p
+                              className={cn(
+                                'truncate text-xs',
+                                chatUsr.hasUnread
+                                  ? 'font-semibold text-foreground'
+                                  : 'text-muted-foreground'
+                              )}
+                            >
+                              {previewText}
+                            </p>
+                          </div>
+                        </div>
+
+                        {chatUsr.lastMessageAt && (
+                          <span className='shrink-0 text-[11px] text-muted-foreground'>
+                            {format(chatUsr.lastMessageAt, 'HH:mm')}
+                          </span>
+                        )}
+                      </button>
+                      <Separator className='my-1' />
+                    </Fragment>
+                  )
+                })
+              )}
+            </ScrollArea>
+          </div>
+
+          {/* Khung nội dung tin nhắn chính */}
+          {selectedUser ? (
+            <div
+              className={cn(
+                'flex flex-1 flex-col rounded-xl border border-purple-600/30 bg-card shadow-xs dark:border-purple-400/30',
+                mobileSelectedUser ? 'flex' : 'hidden sm:flex'
+              )}
+            >
+              {/* Header hội thoại + nút gọi thoại / gọi video */}
+              <div className='flex items-center justify-between border-b px-4 py-3'>
+                <div className='flex min-w-0 items-center gap-3'>
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='ghost'
+                    className='sm:hidden'
+                    onClick={() => setMobileSelectedUser(null)}
+                  >
+                    <ArrowLeft className='size-4' />
+                  </Button>
+                  <Avatar className='size-10 shrink-0'>
+                    <AvatarImage
+                      src={selectedUser.profile}
+                      alt={selectedUser.fullName}
+                    />
+                    <AvatarFallback>
+                      {getDisplayNameInitials(selectedUser.fullName)}
+                    </AvatarFallback>
+                  </Avatar>
+                  <div className='min-w-0'>
+                    <p className='truncate text-sm font-semibold'>
+                      {selectedUser.fullName}
+                    </p>
+                    <p className='text-xs text-muted-foreground'>
+                      {selectedUser.title || 'Trực tuyến'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className='relative flex items-center gap-1.5'>
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='outline'
+                    onClick={() => startCall('audio')}
+                    className='rounded-full border-purple-600/35 transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                    title='Gọi thoại'
+                  >
+                    <Phone className='size-4' />
+                  </Button>
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='outline'
+                    onClick={() => startCall('video')}
+                    className='rounded-full border-purple-600/35 transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                    title='Gọi video'
+                  >
+                    <Video className='size-4' />
+                  </Button>
+
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='ghost'
+                    onClick={() => setShowOptionsMenu((prev) => !prev)}
+                    className='rounded-full'
+                    title='Tùy chọn'
+                  >
+                    <MoreVertical className='size-4' />
+                  </Button>
+
+                  {showOptionsMenu && (
+                    <div
+                      ref={optionsMenuRef}
+                      className='absolute top-11 right-0 z-30 w-56 rounded-lg border bg-popover p-1.5 text-popover-foreground shadow-lg'
+                    >
+                      <button
+                        type='button'
+                        onClick={handleRemoveFriend}
+                        className='flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs hover:bg-accent'
+                      >
+                        <UserMinus className='size-4 text-amber-600' />
+                        <span>Xóa khỏi danh sách trò chuyện</span>
+                      </button>
+                      <button
+                        type='button'
+                        onClick={handleClearHistory}
+                        className='flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs hover:bg-accent'
+                      >
+                        <Trash2 className='size-4 text-rose-600' />
+                        <span>Xóa lịch sử tin nhắn</span>
+                      </button>
+                      <Separator className='my-1' />
+                      <button
+                        type='button'
+                        onClick={handleDeleteAccountData}
+                        className='flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs text-destructive hover:bg-destructive/10'
+                      >
+                        <UserCheck className='size-4' />
+                        <span>Xóa dữ liệu hồ sơ chat</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Danh sách tin nhắn */}
+              <div className='flex-1 space-y-3 overflow-y-auto p-4'>
+                {realtimeMessages.length === 0 ? (
+                  <div className='flex h-full items-center justify-center text-center text-sm text-muted-foreground'>
+                    Chưa có tin nhắn nào. Hãy gửi lời chào hoặc gọi trực tiếp
+                    cho {selectedUser.fullName}.
+                  </div>
+                ) : (
+                  realtimeMessages.map((msg, idx) => {
+                    const isMine = msg.sender === 'You'
+                    return (
+                      <div
+                        key={idx}
+                        className={cn(
+                          'flex flex-col gap-1',
+                          isMine ? 'items-end' : 'items-start'
+                        )}
+                      >
+                        <div
+                          className={cn(
+                            'max-w-[82%] rounded-2xl px-3.5 py-2 text-sm break-words shadow-2xs sm:max-w-[70%]',
+                            isMine
+                              ? 'rounded-br-none bg-purple-600 text-white'
+                              : 'rounded-bl-none border border-purple-600/20 bg-muted text-foreground'
+                          )}
+                        >
+                          {renderMessageBody(msg.message)}
+                        </div>
+                        <span className='px-1 text-[10px] text-muted-foreground'>
+                          {msg.timestamp
+                            ? format(new Date(msg.timestamp), 'HH:mm')
+                            : ''}
+                        </span>
+                      </div>
+                    )
+                  })
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Thanh nhập tin nhắn + đính kèm ảnh / tài liệu */}
+              <form
+                onSubmit={handleSendMessage}
+                className='flex items-center gap-2 border-t p-3'
+              >
+                <input
+                  ref={imageInputRef}
+                  type='file'
+                  accept='image/*'
+                  multiple
+                  className='hidden'
+                  onChange={handleImageUpload}
+                />
+                <input
+                  ref={docInputRef}
+                  type='file'
+                  accept='.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,video/*'
+                  multiple
+                  className='hidden'
+                  onChange={handleDocUpload}
+                />
+
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='outline'
+                  disabled={uploading}
+                  onClick={() => imageInputRef.current?.click()}
+                  className='shrink-0 rounded-lg border-purple-600/35 transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                  title='Gửi hình ảnh'
+                >
+                  <ImagePlus className='size-4' />
+                </Button>
+
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='outline'
+                  disabled={uploading}
+                  onClick={() => docInputRef.current?.click()}
+                  className='shrink-0 rounded-lg border-purple-600/35 transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                  title='Gửi tài liệu hoặc video'
+                >
+                  <Paperclip className='size-4' />
+                </Button>
+
+                <input
+                  type='text'
+                  value={inputMessage}
+                  onChange={(e) => setInputMessage(e.target.value)}
+                  placeholder={
+                    uploading ? 'Đang tải tệp lên...' : 'Nhập tin nhắn...'
+                  }
+                  disabled={uploading}
+                  className='h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3.5 text-sm focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-hidden'
+                />
+
+                <Button
+                  type='submit'
+                  variant='outline'
+                  disabled={uploading || !inputMessage.trim()}
+                  className='h-10 shrink-0 gap-1.5 border-purple-600/40 bg-background px-4 text-sm font-medium text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                >
+                  <Send className='size-4' />
+                  <span className='hidden sm:inline'>Gửi</span>
+                </Button>
+              </form>
+            </div>
+          ) : (
+            <div className='hidden flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-purple-600/30 bg-card p-6 text-center shadow-xs dark:border-purple-400/30 sm:flex'>
+              <MessagesSquare className='size-12 text-purple-500/70' />
+              <h2 className='text-lg font-semibold'>
+                Chọn một cuộc trò chuyện
+              </h2>
+              <p className='max-w-sm text-sm text-muted-foreground'>
+                Chọn thành viên ở danh sách bên trái để nhắn tin, gửi ảnh/tài
+                liệu hoặc gọi thoại / gọi video trực tiếp.
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Modal cảnh báo thuê bao dung lượng lưu trữ */}
         {showQuotaModal && (
           <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4'>
-            <div className='w-full max-w-md rounded-lg border bg-card p-5 text-card-foreground shadow-lg'>
-              <h2 className='text-base font-semibold'>Cảnh báo thuê bao dung lượng lưu trữ</h2>
-              <p className='mt-2 text-sm text-muted-foreground'>
-                {quotaNoticeText ||
-                  'Vui lòng nâng cấp/đăng ký thuê bao dung lượng lưu trữ (mốc cảnh báo 300MB) để sử dụng thoải mái hơn. Hệ thống vẫn cho phép bạn tiếp tục gửi tệp hiện tại.'}
+            <div className='w-full max-w-md space-y-4 rounded-xl border border-purple-600/30 bg-card p-5 shadow-xl'>
+              <h3 className='text-base font-semibold text-purple-700 dark:text-purple-300'>
+                Thông báo dung lượng lưu trữ
+              </h3>
+              <p className='text-sm leading-relaxed text-muted-foreground'>
+                {quotaNoticeText}
               </p>
-              <div className='mt-4 flex justify-end gap-2'>
-                <Button variant='outline' onClick={() => setShowQuotaModal(false)}>
+              <div className='flex justify-end gap-2'>
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={() => setShowQuotaModal(false)}
+                >
                   Tiếp tục dùng
                 </Button>
                 <Button
-                  className='bg-[#6d28d9] text-white hover:bg-purple-800'
+                  type='button'
+                  className='bg-purple-600 text-white hover:bg-purple-700'
                   onClick={() => {
                     setShowQuotaModal(false)
                     window.location.href = STORAGE_PLAN_URL
@@ -1712,7 +1911,7 @@ export function Chats() {
         )}
 
         <NewChat
-          users={users}
+          users={conversations}
           open={createConversationDialogOpened}
           onOpenChange={setCreateConversationDialog}
           onSelectNewChat={(chatData) => {
