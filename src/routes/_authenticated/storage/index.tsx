@@ -366,7 +366,7 @@ function StoragePage() {
   }
 
   // Thực thi phân tích tài liệu có kiểm tra & trừ Credit
-  const executeDocumentAnalysis = async (
+const executeDocumentAnalysis = async (
     file: FileItem,
     promptText: string,
     appendUserMsg: boolean
@@ -391,9 +391,10 @@ function StoragePage() {
 
     try {
       const quotaCheck = await checkAiQuotaForMode(
-        currentUser.uid,
+        currentUser?.uid,
         selectedMode,
-        1
+        1,
+        'storage_ai'
       )
 
       if (!quotaCheck.allowed) {
@@ -413,7 +414,6 @@ function StoragePage() {
         ])
         return
       }
-
       const effectiveMode: AiModelModeId =
         quotaCheck.source === 'free_fallback' ? 'economy' : selectedMode
 
