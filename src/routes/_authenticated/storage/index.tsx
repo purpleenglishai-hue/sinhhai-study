@@ -156,24 +156,86 @@ function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
   return isActiveStatus && isPaidPlan
 }
 
+// Tải buffer an toàn: thử Range trước cho file lớn, nếu CORS từ chối Range thì fallback GET thường
+async function fetchBufferWithFallback(
+  url: string,
+  startByte: number,
+  endByte: number
+): Promise<{ buffer: ArrayBuffer | null; totalSize: number; error?: string }> {
+  try {
+    const resRange = await fetch(url, {
+      headers: { Range: `bytes=${startByte}-${endByte}` },
+      cache: 'no-store',
+    })
+    if (resRange.ok || resRange.status === 206) {
+      const buffer = await resRange.arrayBuffer()
+      const totalHeader = resRange.headers.get('content-range')
+      const totalSize = totalHeader?.includes('/')
+        ? Number(totalHeader.split('/').pop()) || buffer.byteLength
+        : buffer.byteLength
+      return { buffer, totalSize }
+    }
+  } catch {
+    // Fallback sang GET không header Range khi bucket chưa bật CORS cho Range
+  }
+
+  try {
+    const resGet = await fetch(url, { cache: 'no-store' })
+    if (!resGet.ok) {
+      return { buffer: null, totalSize: 0, error: `HTTP ${resGet.status}` }
+    }
+    const fullBuffer = await resGet.arrayBuffer()
+    const sliced = fullBuffer.slice(startByte, Math.min(endByte + 1, fullBuffer.byteLength))
+    return { buffer: sliced, totalSize: fullBuffer.byteLength }
+  } catch (err: any) {
+    return {
+      buffer: null,
+      totalSize: 0,
+      error: err?.message || 'CORS/Network error',
+    }
+  }
+}
+
+// Trích xuất text từ XML bên trong .docx/.xlsx/.pptx nếu có
+function extractReadableOfficeText(buffer: ArrayBuffer): string {
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  const raw = decoder.decode(buffer)
+  // Tìm các đoạn <w:t> hoặc <t> trong OOXML trước
+  const xmlMatches = Array.from(raw.matchAll(/<(?:w:t|t)[^>]*>([^<]+)<\/(?:w:t|t)>/g))
+  if (xmlMatches.length > 0) {
+    return xmlMatches
+      .map((m) => m[1])
+      .join(' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  }
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
 async function extractFileContentForAI(
   file: FileItem,
   maxChars: number,
   chunkIndex = 0
-): Promise<{ content: string; note: string }> {
+): Promise<{ content: string; note: string; fetchFailed: boolean }> {
   const ext = file.ext || getFileExt(file.name)
 
   if (IMAGE_EXTS.has(ext)) {
     return {
       content: '',
       note: `Tệp hình ảnh (${ext || 'image'}). Phân tích trực tiếp qua vision.`,
+      fetchFailed: false,
     }
   }
 
   if (MEDIA_EXTS.has(ext)) {
     return {
       content: '',
-      note: `Tệp đa phương tiện (${ext}, ${file.size}). Cần xử lý metadata/transcript riêng nếu vượt giới hạn multimodal của model.`,
+      note: `Tệp đa phương tiện (${ext}, ${file.size}).`,
+      fetchFailed: false,
     }
   }
 
@@ -181,60 +243,45 @@ async function extractFileContentForAI(
   const startByte = chunkIndex * chunkSizeBytes
   const endByte = startByte + chunkSizeBytes - 1
 
-  try {
-    const res = await fetch(file.url, {
-      headers: { Range: `bytes=${startByte}-${endByte}` },
-    })
+  const { buffer, totalSize, error } = await fetchBufferWithFallback(
+    file.url,
+    startByte,
+    endByte
+  )
 
-    if (!res.ok && res.status !== 206) {
-      return {
-        content: '',
-        note: `Không tải được nội dung trực tiếp (HTTP ${res.status}).`,
-      }
-    }
-
-    const arrayBuffer = await res.arrayBuffer()
-    const totalHeader = res.headers.get('content-range')
-    const totalSize = totalHeader?.includes('/')
-      ? Number(totalHeader.split('/').pop()) || file.sizeBytes || arrayBuffer.byteLength
-      : file.sizeBytes || arrayBuffer.byteLength
-
-    if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
-      const decoder = new TextDecoder('utf-8', { fatal: false })
-      const raw = decoder.decode(arrayBuffer)
-      const readable = raw
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-        .replace(/\s{2,}/g, ' ')
-        .trim()
-
-      const note = `Tệp nhị phân ${ext} (${formatBytes(totalSize)}), cửa sổ đọc byte ${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}.`
-      return {
-        content: readable.slice(0, maxChars),
-        note,
-      }
-    }
-
-    const decoder = new TextDecoder('utf-8', { fatal: false })
-    const text = decoder.decode(arrayBuffer)
-    const cleaned = TEXT_EXTS.has(ext)
-      ? text
-      : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-
-    const note =
-      totalSize > chunkSizeBytes
-        ? `Tệp lớn (${formatBytes(totalSize)}) — phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
-        : `Tệp ${formatBytes(totalSize)}.`
-
-    return {
-      content: cleaned.trim().slice(0, maxChars),
-      note,
-    }
-  } catch (err: any) {
+  if (!buffer) {
     return {
       content: '',
-      note: `Lỗi đọc dữ liệu file: ${err?.message || 'không xác định'}.`,
+      note: `Không thể tải trực tiếp nội dung tệp từ Storage (${error || 'CORS blocked'}).`,
+      fetchFailed: true,
     }
+  }
+
+  if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
+    const readable = extractReadableOfficeText(buffer)
+    const note = `Tệp ${ext} (${formatBytes(totalSize)}), phân đoạn #${chunkIndex + 1}.`
+    return {
+      content: readable.slice(0, maxChars),
+      note,
+      fetchFailed: false,
+    }
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  const text = decoder.decode(buffer)
+  const cleaned = TEXT_EXTS.has(ext)
+    ? text
+    : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+
+  const note =
+    totalSize > chunkSizeBytes
+      ? `Tệp lớn (${formatBytes(totalSize)}) — phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
+      : `Tệp ${formatBytes(totalSize)}.`
+
+  return {
+    content: cleaned.trim().slice(0, maxChars),
+    note,
+    fetchFailed: false,
   }
 }
 
@@ -422,7 +469,7 @@ function StoragePage() {
       ? `Hãy phân tích kỹ hình ảnh "${file.name}" và thực hiện yêu cầu: ${promptText}`
       : extracted.content
         ? `Tệp: "${file.name}" (${extracted.note}).\nNội dung trích xuất:\n"""\n${extracted.content}\n"""\n\nYêu cầu: ${promptText}`
-        : `Tệp: "${file.name}" (${extracted.note}). Hãy phân tích và hỗ trợ theo yêu cầu: ${promptText}`
+        : `Tệp: "${file.name}" (${extracted.note}). Hãy phân tích theo yêu cầu: ${promptText}`
 
     userContent.push({
       type: 'text',
@@ -457,7 +504,7 @@ function StoragePage() {
                 {
                   role: 'system',
                   content:
-                    'Bạn là trợ lý phân tích tài liệu chuyên sâu của sinhHAI. Làm theo chính xác yêu cầu của người dùng dựa trên dữ liệu tệp được cung cấp, trình bày rõ ràng bằng tiếng Việt.',
+                    'Bạn là trợ lý phân tích tài liệu chuyên sâu của sinhHAI. Trả lời trực tiếp, rõ ràng bằng tiếng Việt. Không tự bịa thông báo lỗi CORS/Failed to fetch nếu không có yêu cầu.',
                 },
                 {
                   role: 'user',
@@ -471,7 +518,12 @@ function StoragePage() {
         const data = await response.json()
         if (response.ok) {
           const content = data?.choices?.[0]?.message?.content?.trim()
-          if (content) return content
+          if (content) {
+            if (extracted.fetchFailed && !file.isImage) {
+              return `⚠️ Trình duyệt bị chặn CORS khi đọc trực tiếp tệp từ Firebase Storage (cần cấu hình CORS cho bucket \`purple-english-ai.firebasestorage.app\`).\n\n${content}`
+            }
+            return content
+          }
         }
 
         lastErrorMessage =
