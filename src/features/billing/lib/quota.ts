@@ -39,7 +39,7 @@ export interface UserSubscription {
   aiCreditsRemaining?: number
   freeFallbackUsedToday?: number
   freeFallbackDateKey?: string
-  status?: 'active' | 'expired' | string
+  status?: 'active' | 'expired' | 'paid' | 'trialing' | string
   activatedAt?: string
   expiresAt?: string
 }
@@ -60,9 +60,9 @@ export interface QuotaCheckResult {
   storageQuotaGb: number
 }
 
-const GUEST_UPGRADE_POPUP_EVERY = 3 // Khách chưa đăng nhập: nhắc nâng cấp mỗi 3 lượt test, vẫn cho dùng tiếp
-const AUTH_FREE_UPGRADE_POPUP_EVERY = 5 // Đã đăng nhập chưa mua gói: nhắc nâng cấp mỗi 5 lượt test, vẫn cho dùng tiếp
-const PAID_EXHAUSTED_POPUP_EVERY = 5 // Đã mua gói nhưng hết Credit kỳ: nhắc gói bổ sung mỗi 5 lượt miễn phí dự phòng
+const GUEST_UPGRADE_POPUP_EVERY = 3
+const AUTH_FREE_UPGRADE_POPUP_EVERY = 5
+const PAID_EXHAUSTED_POPUP_EVERY = 5
 const GUEST_STORAGE_KEY = 'sinhhai_guest_quota_v1'
 const PRICING_ROUTE = '/pricing'
 
@@ -107,6 +107,33 @@ function getPremiumFeatureLabel(feature: QuotaFeatureType): string {
   return 'Tính năng nâng cao'
 }
 
+function normalizePlanKey(sub: UserSubscription): PlanId | null {
+  const raw = String(sub.planId || sub.planName || '').toLowerCase()
+  if (!raw || raw === 'free' || raw === 'none' || raw === 'guest') return null
+  if (raw.includes('vip')) return 'vip'
+  if (raw.includes('pro') || raw.includes('nâng cao') || raw.includes('nang cao')) {
+    return 'pro'
+  }
+  if (raw.includes('basic') || raw.includes('cơ bản') || raw.includes('co ban')) {
+    return 'basic'
+  }
+  return 'basic'
+}
+
+function isSubscriptionActiveStatus(sub: UserSubscription): boolean {
+  const status = String(sub.status || 'active').toLowerCase()
+  if (status === 'expired' || status === 'cancelled' || status === 'canceled') {
+    return false
+  }
+  if (sub.expiresAt) {
+    const expTime = new Date(sub.expiresAt).getTime()
+    if (!Number.isNaN(expTime) && Date.now() > expTime) {
+      return false
+    }
+  }
+  return status === 'active' || status === 'paid' || status === 'trialing'
+}
+
 export async function getUserSubscription(
   uid?: string | null
 ): Promise<UserSubscription | null> {
@@ -130,7 +157,6 @@ export async function checkAiQuotaForMode(
 
   // 1. KHÁCH LẠ CHƯA ĐĂNG NHẬP
   if (!uid) {
-    // Chặn Tạo hình AI & Kho tài liệu, mở popup dẫn sang /pricing
     if (isPremiumOnlyFeature) {
       return {
         allowed: false,
@@ -149,7 +175,6 @@ export async function checkAiQuotaForMode(
       }
     }
 
-    // Thao tác test cơ bản: cho dùng free không giới hạn lượt, nhắc nâng cấp mỗi 3 lượt
     const usedGuest = getGuestUsedToday()
     const nextTurn = usedGuest + 1
     const showPopup =
@@ -176,10 +201,10 @@ export async function checkAiQuotaForMode(
   }
 
   const sub = await getUserSubscription(uid)
+  const planKey = sub ? normalizePlanKey(sub) : null
 
-  // 2. ĐÃ ĐĂNG NHẬP NHƯNG CHƯA NÂNG CẤP GÓI
-  if (!sub || !sub.planName) {
-    // Chặn Tạo hình AI & Kho tài liệu, mở popup dẫn sang /pricing
+  // 2. ĐÃ ĐĂNG NHẬP NHƯNG CHƯA CÓ GÓI TRẢ PHÍ
+  if (!sub || !planKey) {
     if (isPremiumOnlyFeature) {
       return {
         allowed: false,
@@ -188,7 +213,7 @@ export async function checkAiQuotaForMode(
         shouldSuggestAddon: true,
         shouldShowUpgradePopup: true,
         upgradeUrl: PRICING_ROUTE,
-        reason: `${getPremiumFeatureLabel(feature)} chỉ áp dụng cho thành viên đã nâng cấp gói. Hãy chọn gói phù hợp tại trang Bảng giá để sử dụng ngay.`,
+        reason: `${getPremiumFeatureLabel(feature)} chỉ áp dụng cho thành viên đã đăng ký gói. Hãy chọn gói tại trang Bảng giá để mở khóa 3 chế độ AI.`,
         mode: 'economy',
         requiredCredits,
         subscription: null,
@@ -197,7 +222,6 @@ export async function checkAiQuotaForMode(
       }
     }
 
-    // Thao tác test cơ bản: cho dùng free liên tục, nhắc nâng cấp mỗi 5 lượt
     const usedFree =
       sub?.freeFallbackDateKey === todayKey
         ? Number(sub?.freeFallbackUsedToday || 0)
@@ -215,7 +239,7 @@ export async function checkAiQuotaForMode(
       shouldShowUpgradePopup: showPopup,
       upgradeUrl: PRICING_ROUTE,
       reason: showPopup
-        ? 'Bạn đang dùng chế độ miễn phí cơ bản. Nâng cấp gói để mở khóa Tạo hình AI, Kho lưu trữ tài liệu và tốc độ xử lý cao hơn!'
+        ? 'Bạn đang dùng chế độ miễn phí cơ bản. Nâng cấp gói để mở khóa Tạo hình AI, Kho lưu trữ tài liệu và đủ 3 chế độ AI!'
         : undefined,
       mode: 'economy',
       requiredCredits: 0,
@@ -225,61 +249,56 @@ export async function checkAiQuotaForMode(
     }
   }
 
-  // 3. ĐÃ ĐĂNG KÝ GÓI -> KIỂM TRA HẠN SỬ DỤNG
-  if (sub.expiresAt) {
-    const expTime = new Date(sub.expiresAt).getTime()
-    if (!Number.isNaN(expTime) && Date.now() > expTime) {
-      if (isPremiumOnlyFeature) {
-        return {
-          allowed: false,
-          tier: 'paid_expired',
-          source: 'none',
-          shouldSuggestAddon: true,
-          shouldShowUpgradePopup: true,
-          upgradeUrl: PRICING_ROUTE,
-          reason: `Gói dịch vụ của bạn đã hết hạn nên tạm khóa ${getPremiumFeatureLabel(feature)}. Vui lòng gia hạn tại trang Bảng giá.`,
-          mode,
-          requiredCredits,
-          subscription: sub,
-          remainingCredits: 0,
-          storageQuotaGb: Number(sub.storageQuotaGb || 0),
-        }
-      }
-
-      // Hết hạn gói vẫn cho test cơ bản miễn phí và nhắc gia hạn mỗi 5 lượt
-      const usedToday =
-        sub.freeFallbackDateKey === todayKey
-          ? Number(sub.freeFallbackUsedToday || 0)
-          : 0
-      const nextTurn = usedToday + 1
-      const showPopup =
-        nextTurn >= AUTH_FREE_UPGRADE_POPUP_EVERY &&
-        nextTurn % AUTH_FREE_UPGRADE_POPUP_EVERY === 0
-
+  // 3. ĐÃ ĐĂNG KÝ GÓI -> KIỂM TRA TRẠNG THÁI & HẠN SỬ DỤNG
+  if (!isSubscriptionActiveStatus(sub)) {
+    if (isPremiumOnlyFeature) {
       return {
-        allowed: true,
+        allowed: false,
         tier: 'paid_expired',
-        source: 'free_fallback',
+        source: 'none',
         shouldSuggestAddon: true,
-        shouldShowUpgradePopup: showPopup,
+        shouldShowUpgradePopup: true,
         upgradeUrl: PRICING_ROUTE,
-        reason: showPopup
-          ? 'Gói dịch vụ của bạn đã hết hạn. Bạn vẫn có thể dùng bản miễn phí cơ bản hoặc gia hạn tại trang Bảng giá.'
-          : undefined,
-        mode: 'economy',
-        requiredCredits: 0,
+        reason: `Gói dịch vụ của bạn đã hết hạn nên tạm khóa ${getPremiumFeatureLabel(feature)}. Vui lòng gia hạn tại trang Bảng giá.`,
+        mode,
+        requiredCredits,
         subscription: sub,
         remainingCredits: 0,
         storageQuotaGb: Number(sub.storageQuotaGb || 0),
       }
     }
+
+    const usedToday =
+      sub.freeFallbackDateKey === todayKey
+        ? Number(sub.freeFallbackUsedToday || 0)
+        : 0
+    const nextTurn = usedToday + 1
+    const showPopup =
+      nextTurn >= AUTH_FREE_UPGRADE_POPUP_EVERY &&
+      nextTurn % AUTH_FREE_UPGRADE_POPUP_EVERY === 0
+
+    return {
+      allowed: true,
+      tier: 'paid_expired',
+      source: 'free_fallback',
+      shouldSuggestAddon: true,
+      shouldShowUpgradePopup: showPopup,
+      upgradeUrl: PRICING_ROUTE,
+      reason: showPopup
+        ? 'Gói dịch vụ của bạn đã hết hạn. Bạn vẫn có thể dùng bản miễn phí cơ bản hoặc gia hạn tại trang Bảng giá.'
+        : undefined,
+      mode: 'economy',
+      requiredCredits: 0,
+      subscription: sub,
+      remainingCredits: 0,
+      storageQuotaGb: Number(sub.storageQuotaGb || 0),
+    }
   }
 
-  const planKey = (sub.planId as PlanId) || 'basic'
   const remaining = Number(sub.aiCreditsRemaining ?? sub.aiCreditsMonthly ?? 0)
   const storageQuotaGb = Number(sub.storageQuotaGb || 0)
 
-  // Còn đủ Credit gói chính
+  // Gói đang hoạt động và còn đủ Credit -> mở đủ 3 chế độ (Nhanh / Cân bằng / Chuyên sâu)
   if (remaining >= requiredCredits) {
     if (!modeConfig.allowedPlans.includes(planKey)) {
       return {
@@ -289,7 +308,7 @@ export async function checkAiQuotaForMode(
         shouldSuggestAddon: true,
         shouldShowUpgradePopup: true,
         upgradeUrl: PRICING_ROUTE,
-        reason: `Chế độ "${modeConfig.name}" áp dụng cho Gói Nâng Cao và Gói VIP Full. Hãy chuyển sang chế độ Cân bằng / Nhanh, hoặc nâng cấp gói.`,
+        reason: `Chế độ "${modeConfig.name}" chưa được bật cho gói hiện tại.`,
         mode,
         requiredCredits,
         subscription: sub,
@@ -331,7 +350,6 @@ export async function checkAiQuotaForMode(
     }
   }
 
-  // Thao tác cơ bản khi hết Credit: vẫn cho dùng miễn phí và nhắc gói bổ sung mỗi 5 lượt
   const usedToday =
     sub.freeFallbackDateKey === todayKey
       ? Number(sub.freeFallbackUsedToday || 0)
