@@ -66,7 +66,7 @@ export const AI_MODEL_MODES: AiModelModeConfig[] = [
       'Ưu tiên model mạnh và phân tích sâu cho tài liệu dài, nhiều file hoặc bài toán phức tạp.',
     openRouterModelHint: 'deep-reasoning',
     baseCredits: 40,
-    allowedPlans: ['pro', 'vip'],
+    allowedPlans: ['basic', 'pro', 'vip'],
   },
 ]
 
@@ -82,7 +82,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     bandwidthGb: 40,
     maxFileSize: '50 MB / tệp',
     aiCreditsMonthly: 1500,
-    apiModeLabel: 'OpenRouter tiêu chuẩn · Chế độ Tiết kiệm & Cân bằng',
+    apiModeLabel: 'OpenRouter tiêu chuẩn · Đủ 3 chế độ Nhanh, Cân bằng & Chuyên sâu',
     highlights: [
       '1.500 Credit AI/tháng qua OpenRouter (reset đầu kỳ)',
       '15 GB kho lưu trữ Firebase Storage (tối đa 50 MB/tệp)',
