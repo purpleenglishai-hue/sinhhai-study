@@ -25,6 +25,7 @@ import {
   AlertTriangle,
   ArrowRight,
   HardDrive,
+  Lock,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -37,7 +38,7 @@ import {
   getDownloadURL,
   listAll,
   deleteObject,
-  StorageReference,
+  type StorageReference,
 } from 'firebase/storage'
 
 // Import hệ thống Gói cước & Quota
@@ -52,12 +53,19 @@ import {
   type UserSubscription,
 } from '@/features/billing/lib/quota'
 
+export const Route = createFileRoute('/_authenticated/storage/')({
+  component: StoragePage,
+})
+
 interface FileItem {
   name: string
   url: string
   size: string
+  sizeBytes?: number
   fullPath: string
   isImage: boolean
+  isAudioOrVideo: boolean
+  ext: string
 }
 
 interface ChatMessage {
@@ -74,53 +82,182 @@ const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
   deep: 'Chuyên sâu',
 }
 
+// Danh sách model đồng bộ theo OpenRouter đang chạy ở sinhHAI (bỏ gemini-2.5-flash & claude-3.5-haiku)
 const OPENROUTER_MODELS_BY_MODE: Record<AiModelModeId, string[]> = {
   economy: [
     (import.meta.env.VITE_OPENROUTER_MODEL_ECONOMY || '').trim(),
-    'google/gemini-2.5-flash-lite',
+    'openai/gpt-4.1-mini',
     'openai/gpt-4o-mini',
-    'openrouter/free',
+    'deepseek/deepseek-v4.1-flash',
+    'mistralai/mistral-5-flash',
   ].filter(Boolean),
   balanced: [
     (import.meta.env.VITE_OPENROUTER_MODEL_BALANCED || '').trim(),
-    'google/gemini-2.5-flash',
-    'anthropic/claude-3.5-haiku',
-    'openai/gpt-4o-mini',
+    'google/gemini-3.8-flash',
+    'anthropic/claude-haiku-5.5',
+    'deepseek/deepseek-v4.1-flash-1214',
+    'openai/gpt-4.1',
   ].filter(Boolean),
   deep: [
     (import.meta.env.VITE_OPENROUTER_MODEL_DEEP || '').trim(),
-    'anthropic/claude-3.7-sonnet',
-    'google/gemini-2.5-pro',
-    'openai/gpt-4o',
+    'anthropic/claude-opus-5.5',
+    'anthropic/claude-sonnet-5.5',
+    'google/gemini-4-hydrogen',
+    'openai/gpt-5',
   ].filter(Boolean),
 }
 
 const FREE_FALLBACK_MODELS = [
   (import.meta.env.VITE_OPENROUTER_MODEL_FREE || '').trim(),
   'openrouter/free',
-  'google/gemma-3-27b-it:free',
 ].filter(Boolean)
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.jfif', '.gif'])
+const MEDIA_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.mp4', '.mov', '.webm'])
+const TEXT_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.xml',
+  '.log',
+  '.tsv',
+  '.html',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.py',
+])
+
+function getFileExt(name: string): string {
+  const idx = name.lastIndexOf('.')
+  return idx >= 0 ? name.slice(idx).toLowerCase() : ''
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`
+}
+
+function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
+  if (!sub) return false
+  const anySub = sub as Record<string, any>
+  const status = String(anySub.status || '').toLowerCase()
+  const planId = String(anySub.planId || anySub.tier || '').toLowerCase()
+  const isActiveStatus =
+    status === 'active' || status === 'trialing' || status === 'paid'
+  const isPaidPlan =
+    Boolean(planId) &&
+    planId !== 'free' &&
+    planId !== 'none' &&
+    planId !== 'guest'
+  return isActiveStatus && isPaidPlan
+}
+
+// Trích xuất text an toàn cho file lớn (hỗ trợ Range chunk cho file tới 2GB, tránh sập RAM)
+async function extractFileContentForAI(
+  file: FileItem,
+  maxChars: number,
+  chunkIndex = 0
+): Promise<{ content: string; note: string }> {
+  const ext = file.ext || getFileExt(file.name)
+
+  if (IMAGE_EXTS.has(ext)) {
+    return {
+      content: '',
+      note: `Tệp hình ảnh (${ext || 'image'}). Phân tích trực tiếp qua vision.`,
+    }
+  }
+
+  if (MEDIA_EXTS.has(ext)) {
+    return {
+      content: '',
+      note: `Tệp đa phương tiện (${ext}, ${file.size}). Cần xử lý metadata/transcript riêng nếu vượt giới hạn multimodal của model.`,
+    }
+  }
+
+  const chunkSizeBytes = 2 * 1024 * 1024 // Đọc tối đa 2MB mỗi lượt để giữ trình duyệt mượt với file 500MB-2GB
+  const startByte = chunkIndex * chunkSizeBytes
+  const endByte = startByte + chunkSizeBytes - 1
+
+  try {
+    const res = await fetch(file.url, {
+      headers: { Range: `bytes=${startByte}-${endByte}` },
+    })
+
+    if (!res.ok && res.status !== 206) {
+      return {
+        content: '',
+        note: `Không tải được nội dung trực tiếp (HTTP ${res.status}).`,
+      }
+    }
+
+    const arrayBuffer = await res.arrayBuffer()
+    const totalHeader = res.headers.get('content-range')
+    const totalSize = totalHeader?.includes('/')
+      ? Number(totalHeader.split('/').pop()) || file.sizeBytes || arrayBuffer.byteLength
+      : file.sizeBytes || arrayBuffer.byteLength
+
+    // Nếu là .docx (ZIP chứa XML): lọc chuỗi text readable thay vì in rác PK...
+    if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
+      const decoder = new TextDecoder('utf-8', { fatal: false })
+      const raw = decoder.decode(arrayBuffer)
+      const readable = raw
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+
+      const note = `Tệp nhị phân ${ext} (${formatBytes(totalSize)}), cửa sổ đọc byte ${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}. Khuyên dùng parser chuyên biệt ở backend nếu tài liệu nén/mã hóa nặng.`
+      return {
+        content: readable.slice(0, maxChars),
+        note,
+      }
+    }
+
+    const decoder = new TextDecoder('utf-8', { fatal: false })
+    const text = decoder.decode(arrayBuffer)
+    const cleaned = TEXT_EXTS.has(ext)
+      ? text
+      : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+
+    const note =
+      totalSize > chunkSizeBytes
+        ? `Tệp lớn (${formatBytes(totalSize)}) — đang đọc phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
+        : `Tệp ${formatBytes(totalSize)}.`
+
+    return {
+      content: cleaned.trim().slice(0, maxChars),
+      note,
+    }
+  } catch (err: any) {
+    return {
+      content: '',
+      note: `Lỗi đọc dữ liệu file: ${err?.message || 'không xác định'}.`,
+    }
+  }
+}
 
 function StoragePage() {
   const navigate = useNavigate()
   const [currentUser, setCurrentUser] = useState<any>(auth.currentUser)
   const [subscription, setSubscription] = useState<UserSubscription | null>(null)
+  const [loadingSub, setLoadingSub] = useState<boolean>(true)
   const [uploading, setUploading] = useState<boolean>(false)
   const [progress, setProgress] = useState<number>(0)
   const [files, setFiles] = useState<FileItem[]>([])
 
-  // Trạng thái kiểu hiển thị: 'grid' (Bìa sách) hoặc 'list' (Danh sách)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
-
-  // Chế độ model do người dùng chọn (Nhanh / Cân bằng / Chuyên sâu)
   const [selectedMode, setSelectedMode] = useState<AiModelModeId>('balanced')
+  const [chunkIndex, setChunkIndex] = useState<number>(0)
   const [quotaNotice, setQuotaNotice] = useState<{
     message: string
     suggestAddon: boolean
     isFallback?: boolean
   } | null>(null)
 
-  // Trạng thái cho tính năng AI đọc tài liệu & hỏi đáp sâu
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null)
   const [analyzing, setAnalyzing] = useState<boolean>(false)
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([])
@@ -128,6 +265,9 @@ function StoragePage() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
 
+  const hasPaidPlan = isPaidSubscriptionActive(subscription)
+
+  // Hỗ trợ nâng tới 2GB+ nếu gói của user cấu hình cao hơn
   const storageQuotaGb = subscription?.storageQuotaGb
     ? Number(subscription.storageQuotaGb)
     : 1
@@ -137,7 +277,6 @@ function StoragePage() {
     return (import.meta.env.VITE_OPENROUTER_API_KEY || '').trim()
   }
 
-  // Lấy danh sách tài liệu RIÊNG BIỆT theo UID của từng user
   const fetchUserFiles = useCallback(
     async (uid: string, quotaGbLabel = storageQuotaGb) => {
       try {
@@ -149,20 +288,18 @@ function StoragePage() {
             ? itemRef.name.substring(itemRef.name.indexOf('_') + 1)
             : itemRef.name
 
-          const lowerName = originalName.toLowerCase()
-          const isImage =
-            lowerName.endsWith('.png') ||
-            lowerName.endsWith('.jpg') ||
-            lowerName.endsWith('.jpeg') ||
-            lowerName.endsWith('.webp') ||
-            lowerName.endsWith('.jfif')
+          const ext = getFileExt(originalName)
+          const isImage = IMAGE_EXTS.has(ext)
+          const isAudioOrVideo = MEDIA_EXTS.has(ext)
 
           return {
             name: originalName,
             url,
-            size: `Gói lưu trữ ${quotaGbLabel} GB`,
+            size: `Hạn mức ${quotaGbLabel} GB`,
             fullPath: itemRef.fullPath,
             isImage,
+            isAudioOrVideo,
+            ext,
           }
         })
         const resolvedFiles = await Promise.all(filePromises)
@@ -174,25 +311,25 @@ function StoragePage() {
     [storageQuotaGb]
   )
 
-  // Theo dõi trạng thái đăng nhập thực tế của user & gói cước
   useEffect(() => {
     const unsubscribe = auth.onAuthStateChanged(async (user) => {
       setCurrentUser(user)
+      setLoadingSub(true)
       if (user) {
         const sub = await getUserSubscription(user.uid)
         setSubscription(sub)
         const quotaGb = sub?.storageQuotaGb ? Number(sub.storageQuotaGb) : 1
-        fetchUserFiles(user.uid, quotaGb)
+        await fetchUserFiles(user.uid, quotaGb)
       } else {
         setSubscription(null)
         setFiles([])
         setSelectedFile(null)
       }
+      setLoadingSub(false)
     })
     return () => unsubscribe()
   }, [fetchUserFiles])
 
-  // Tải file lên kho cá nhân theo hạn mức gói của user
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
@@ -203,7 +340,7 @@ function StoragePage() {
 
     if (file.size > maxUploadBytes) {
       toast.error(
-        `Tài liệu vượt quá hạn mức ${storageQuotaGb} GB của gói hiện tại. Vui lòng nâng cấp dung lượng.`
+        `Tài liệu (${formatBytes(file.size)}) vượt quá hạn mức ${storageQuotaGb} GB của gói hiện tại.`
       )
       return
     }
@@ -229,13 +366,12 @@ function StoragePage() {
       async () => {
         setUploading(false)
         setProgress(0)
-        toast.success(`Đã tải lên "${file.name}"`)
+        toast.success(`Đã tải lên "${file.name}" (${formatBytes(file.size)})`)
         fetchUserFiles(currentUser.uid)
       }
     )
   }
 
-  // Xóa tài liệu khỏi kho cá nhân trên Firebase Storage
   const handleDeleteFile = async (fileItem: FileItem) => {
     if (!confirm(`Bạn có chắc chắn muốn xóa tài liệu "${fileItem.name}" không?`))
       return
@@ -257,39 +393,25 @@ function StoragePage() {
     }
   }
 
-  // Đọc dữ liệu thực từ file trên Firebase Storage và gửi tới OpenRouter API
   const callOpenRouterWithStorageFile = async (
     file: FileItem,
     promptText: string,
     mode: AiModelModeId,
-    isFreeFallback: boolean
+    isFreeFallback: boolean,
+    currentChunk: number
   ): Promise<string> => {
     const apiKey = getOpenRouterApiKey()
     if (!apiKey) {
-      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages. Vui lòng thêm biến môi trường (dạng sk-or-...) và build lại ứng dụng.'
+      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages.'
     }
     if (!apiKey.startsWith('sk-or-')) {
-      return '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter (cần bắt đầu bằng "sk-or-"). Vui lòng kiểm tra lại biến môi trường trên Cloudflare Pages.'
+      return '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter (cần bắt đầu bằng "sk-or-").'
     }
 
-    let extractedText = ''
-    if (!file.isImage) {
-      try {
-        const resFile = await fetch(file.url)
-        if (resFile.ok) {
-          const blob = await resFile.blob()
-          const rawText = await blob.text()
-          const cleaned = rawText
-            .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-            .replace(/\s{3,}/g, ' ')
-            .trim()
-          const maxChars = isFreeFallback ? 4000 : 12000
-          extractedText = cleaned.slice(0, maxChars)
-        }
-      } catch {
-        extractedText = ''
-      }
-    }
+    const maxChars =
+      mode === 'deep' ? 32000 : mode === 'balanced' ? 18000 : 8000
+
+    const extracted = await extractFileContentForAI(file, maxChars, currentChunk)
 
     const userContent: any[] = []
     if (file.isImage && !isFreeFallback) {
@@ -300,10 +422,10 @@ function StoragePage() {
     }
 
     const instruction = file.isImage
-      ? `Hãy phân tích kỹ hình ảnh "${file.name}" trên Firebase Storage và thực hiện yêu cầu: ${promptText}`
-      : extractedText
-        ? `Tệp: "${file.name}". Nội dung trích xuất từ tệp:\n"""\n${extractedText}\n"""\n\nYêu cầu: ${promptText}`
-        : `Tệp: "${file.name}". Hãy phân tích và hỗ trợ yêu cầu dựa trên tên tệp và thông tin tài liệu: ${promptText}`
+      ? `Hãy phân tích kỹ hình ảnh "${file.name}" và thực hiện yêu cầu: ${promptText}`
+      : extracted.content
+        ? `Tệp: "${file.name}" (${extracted.note}).\nNội dung trích xuất:\n"""\n${extracted.content}\n"""\n\nYêu cầu: ${promptText}`
+        : `Tệp: "${file.name}" (${extracted.note}). Hãy phân tích và hỗ trợ theo yêu cầu: ${promptText}`
 
     userContent.push({
       type: 'text',
@@ -333,12 +455,12 @@ function StoragePage() {
             },
             body: JSON.stringify({
               model: modelName,
+              max_tokens: mode === 'deep' ? 4096 : 2048,
               messages: [
                 {
                   role: 'system',
-                  content: isFreeFallback
-                    ? 'Bạn là trợ lý đọc tài liệu của sinhHAI ở chế độ miễn phí cơ bản. Trả lời ngắn gọn, rõ ràng bằng tiếng Việt.'
-                    : 'Bạn là trợ lý AI đọc và phân tích tài liệu/hình ảnh chuyên sâu của sinhHAI. Trả lời rõ ràng, mạch lạc, chính xác bằng tiếng Việt.',
+                  content:
+                    'Bạn là trợ lý phân tích tài liệu chuyên sâu của sinhHAI. Làm theo chính xác yêu cầu của người dùng dựa trên dữ liệu tệp được cung cấp, trình bày rõ ràng bằng tiếng Việt.',
                 },
                 {
                   role: 'user',
@@ -365,14 +487,24 @@ function StoragePage() {
     throw new Error(lastErrorMessage)
   }
 
-  // Thực thi phân tích tài liệu có kiểm tra & trừ Credit
-const executeDocumentAnalysis = async (
+  const executeDocumentAnalysis = async (
     file: FileItem,
     promptText: string,
-    appendUserMsg: boolean
+    appendUserMsg: boolean,
+    overrideChunk = chunkIndex
   ) => {
     if (!currentUser?.uid) {
       toast.error('Vui lòng đăng nhập để sử dụng AI phân tích tài liệu.')
+      return
+    }
+
+    if (!hasPaidPlan) {
+      setQuotaNotice({
+        message:
+          'Tính năng Phân tích tài liệu AI chỉ mở cho tài khoản đã đăng ký gói cước trả phí.',
+        suggestAddon: true,
+      })
+      toast.error('Vui lòng đăng ký gói cước để mở khóa 3 chế độ Nhanh / Cân bằng / Chuyên sâu.')
       return
     }
 
@@ -391,7 +523,7 @@ const executeDocumentAnalysis = async (
 
     try {
       const quotaCheck = await checkAiQuotaForMode(
-        currentUser?.uid,
+        currentUser.uid,
         selectedMode,
         1,
         'storage_ai'
@@ -401,39 +533,29 @@ const executeDocumentAnalysis = async (
         setQuotaNotice({
           message:
             quotaCheck.reason ||
-            'Chưa đủ quyền hoặc hạn mức để chạy phân tích AI.',
-          suggestAddon: quotaCheck.shouldSuggestAddon,
+            'Hết credit/hạn mức kỳ này. Vui lòng mua thêm gói bổ sung để tiếp tục.',
+          suggestAddon: quotaCheck.shouldSuggestAddon ?? true,
         })
         setChatHistory((prev) => [
           ...prev,
           {
             id: `${Date.now()}-err`,
             role: 'ai',
-            text: `⚠️ ${quotaCheck.reason || 'Không thể thực hiện phân tích lúc này.'}`,
+            text: `⚠️ ${quotaCheck.reason || 'Hết credit phân tích tài liệu.'}`,
           },
         ])
         return
       }
+
       const effectiveMode: AiModelModeId =
         quotaCheck.source === 'free_fallback' ? 'economy' : selectedMode
-
-      if (quotaCheck.source === 'free_fallback') {
-        setQuotaNotice({
-          message:
-            quotaCheck.reason ||
-            'Đang chạy ở chế độ miễn phí cơ bản do hết hạn mức gói chính trong kỳ.',
-          suggestAddon: true,
-          isFallback: true,
-        })
-      } else {
-        setQuotaNotice(null)
-      }
 
       const answer = await callOpenRouterWithStorageFile(
         file,
         promptText,
         effectiveMode,
-        quotaCheck.source === 'free_fallback'
+        quotaCheck.source === 'free_fallback',
+        overrideChunk
       )
 
       await consumeAiCredits(
@@ -444,6 +566,7 @@ const executeDocumentAnalysis = async (
 
       const updatedSub = await getUserSubscription(currentUser.uid)
       setSubscription(updatedSub)
+      setQuotaNotice(null)
 
       setChatHistory((prev) => [
         ...prev,
@@ -463,7 +586,7 @@ const executeDocumentAnalysis = async (
         {
           id: `${Date.now()}-err`,
           role: 'ai',
-          text: `⚠️ Đã xảy ra lỗi khi kết nối AI phân tích: ${error?.message || 'Vui lòng thử lại.'}`,
+          text: `⚠️ Lỗi phân tích tài liệu: ${error?.message || 'Vui lòng thử lại.'}`,
         },
       ])
     } finally {
@@ -471,21 +594,21 @@ const executeDocumentAnalysis = async (
     }
   }
 
-  // Bắt đầu phân tích tài liệu khi chọn file
   const handleStartAnalysis = async (file: FileItem) => {
     setSelectedFile(file)
+    setChunkIndex(0)
     setChatHistory([])
     await executeDocumentAnalysis(
       file,
-      'Hãy đọc, phân tích chi tiết nội dung/hình ảnh thực của tệp này, tóm tắt các ý chính và gợi ý câu hỏi khai thác thêm.',
-      false
+      'Phân tích chi tiết tài liệu này theo yêu cầu, tóm tắt cấu trúc, điểm cốt lõi, số liệu quan trọng và đề xuất hành động.',
+      false,
+      0
     )
   }
 
-  // Gửi câu hỏi tùy chỉnh hoặc câu lệnh nhanh (Quick Prompt)
   const sendAIRequest = async (promptText: string) => {
     if (!promptText.trim() || !selectedFile || analyzing) return
-    await executeDocumentAnalysis(selectedFile, promptText.trim(), true)
+    await executeDocumentAnalysis(selectedFile, promptText.trim(), true, chunkIndex)
   }
 
   const handleSendPrompt = (e: React.FormEvent) => {
@@ -496,7 +619,6 @@ const executeDocumentAnalysis = async (
     sendAIRequest(q)
   }
 
-  // Tiện ích 1: Sao chép kết quả AI
   const handleCopyResult = async (msg: ChatMessage) => {
     try {
       await navigator.clipboard.writeText(msg.text)
@@ -508,7 +630,6 @@ const executeDocumentAnalysis = async (
     }
   }
 
-  // Tiện ích 2: Tải kết quả về máy (.txt)
   const handleDownloadResult = (msg: ChatMessage) => {
     const baseName = (selectedFile?.name || 'phan-tich-tai-lieu').replace(
       /\.[^/.]+$/,
@@ -526,7 +647,6 @@ const executeDocumentAnalysis = async (
     toast.success('Đã tải tệp phân tích về máy')
   }
 
-  // Tiện ích 3: Lưu thẳng kết quả phân tích vào Kho tài liệu Firebase Storage
   const handleSaveToStorage = async (msg: ChatMessage) => {
     if (!currentUser?.uid) {
       toast.error('Vui lòng đăng nhập để lưu vào Kho tài liệu.')
@@ -566,15 +686,13 @@ const executeDocumentAnalysis = async (
       </Header>
 
       <Main className='flex min-w-0 flex-1 flex-col gap-6 p-4 sm:p-6'>
-        {/* Phần đầu trang responsive */}
         <div className='flex flex-col justify-between gap-4 sm:flex-row sm:items-center'>
           <div className='min-w-0'>
             <h1 className='text-xl font-bold tracking-tight sm:text-2xl'>
               Thư viện & Kho tài liệu AI
             </h1>
             <p className='text-xs text-muted-foreground sm:text-sm'>
-              Quản lý tài liệu cá nhân trên Firebase Storage và phân tích cùng
-              AI qua OpenRouter.
+              Kho lưu trữ {storageQuotaGb} GB (hỗ trợ tệp nặng theo gói) & phân tích đa định dạng qua OpenRouter.
             </p>
           </div>
 
@@ -598,13 +716,12 @@ const executeDocumentAnalysis = async (
                 className='hidden'
                 onChange={handleFileUpload}
                 disabled={uploading}
-                accept='.pdf,.doc,.docx,.txt,.epub,.png,.jpg,.jpeg,.webp'
+                accept='.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.epub,.png,.jpg,.jpeg,.webp,.mp3,.mp4'
               />
             </label>
           </div>
         </div>
 
-        {/* Thông báo dự phòng miễn phí / Gợi ý gói bổ sung */}
         {quotaNotice && (
           <div className='flex flex-col justify-between gap-3 rounded-xl border border-purple-600/35 bg-purple-50/60 p-3.5 text-xs dark:bg-purple-950/30 sm:flex-row sm:items-center sm:text-sm'>
             <div className='flex items-start gap-2.5'>
@@ -619,21 +736,19 @@ const executeDocumentAnalysis = async (
                 onClick={() => navigate({ to: '/pricing' as any })}
                 className='shrink-0 gap-1.5 border-purple-600/40 bg-background text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
               >
-                <span>Đăng ký gói bổ sung</span>
+                <span>Đăng ký / Gia hạn gói</span>
                 <ArrowRight className='size-3.5' />
               </Button>
             )}
           </div>
         )}
 
-        {/* Bố cục Grid 12 cột */}
         <div className='grid min-w-0 flex-1 grid-cols-1 items-start gap-6 lg:grid-cols-12'>
-          {/* Cột danh sách file (Chiếm 4 cột) */}
+          {/* Cột danh sách file */}
           <div className='flex min-h-[420px] min-w-0 flex-col rounded-xl border border-purple-600/30 bg-card p-4 shadow-xs dark:border-purple-400/30 sm:p-5 lg:col-span-4 lg:h-[680px]'>
             <div className='mb-3 flex items-center justify-between border-b pb-2'>
               <h2 className='flex items-center gap-2 text-base font-semibold'>
-                <BookOpen className='size-4 text-purple-600' /> Thư viện của
-                tôi ({files.length})
+                <BookOpen className='size-4 text-purple-600' /> Thư viện của tôi ({files.length})
               </h2>
               <div className='flex items-center rounded-md bg-muted p-1'>
                 <Button
@@ -641,7 +756,6 @@ const executeDocumentAnalysis = async (
                   variant={viewMode === 'grid' ? 'default' : 'ghost'}
                   className={`h-6 w-6 ${viewMode === 'grid' ? 'bg-purple-600 text-white hover:bg-purple-700' : ''}`}
                   onClick={() => setViewMode('grid')}
-                  title='Hiển thị dạng Bìa sách'
                 >
                   <LayoutGrid size={13} />
                 </Button>
@@ -650,7 +764,6 @@ const executeDocumentAnalysis = async (
                   variant={viewMode === 'list' ? 'default' : 'ghost'}
                   className={`h-6 w-6 ${viewMode === 'list' ? 'bg-purple-600 text-white hover:bg-purple-700' : ''}`}
                   onClick={() => setViewMode('list')}
-                  title='Hiển thị dạng Danh sách'
                 >
                   <List size={13} />
                 </Button>
@@ -660,9 +773,7 @@ const executeDocumentAnalysis = async (
             {files.length === 0 ? (
               <div className='flex flex-1 flex-col items-center justify-center p-4 text-center text-muted-foreground'>
                 <BookOpen className='mb-2 size-10 text-purple-300' />
-                <p className='text-xs'>
-                  Chưa có tài liệu nào trong thư viện.
-                </p>
+                <p className='text-xs'>Chưa có tài liệu nào trong thư viện.</p>
               </div>
             ) : (
               <div className='flex-1 overflow-y-auto pr-1'>
@@ -689,28 +800,19 @@ const executeDocumentAnalysis = async (
                             </div>
                           ) : (
                             <div className='relative mb-2 flex h-20 w-14 flex-col items-center justify-center overflow-hidden rounded-md border border-purple-400/30 bg-gradient-to-br from-purple-700 to-indigo-900 p-1 text-white shadow-md'>
-                              <div className='absolute top-0 right-0 h-3 w-3 rounded-bl-full bg-white/20' />
-                              <FileText
-                                size={20}
-                                className='mb-1 text-purple-200'
-                              />
+                              <FileText size={20} className='mb-1 text-purple-200' />
                               <span className='w-full truncate px-1 text-center text-[8px] font-bold tracking-wider text-purple-100 uppercase'>
-                                Tài liệu
+                                {file.ext.replace('.', '') || 'FILE'}
                               </span>
                             </div>
                           )}
-                          <span
-                            className='line-clamp-2 w-full text-xs font-semibold'
-                            title={file.name}
-                          >
+                          <span className='line-clamp-2 w-full text-xs font-semibold' title={file.name}>
                             {file.name}
                           </span>
                         </div>
 
                         <div className='mt-auto flex items-center justify-between border-t pt-2 text-[10px] text-muted-foreground'>
-                          <span className='max-w-[75%] truncate' title={file.size}>
-                            {file.size}
-                          </span>
+                          <span className='max-w-[75%] truncate'>{file.size}</span>
                           <Button
                             size='icon'
                             variant='ghost'
@@ -719,7 +821,6 @@ const executeDocumentAnalysis = async (
                               e.stopPropagation()
                               handleDeleteFile(file)
                             }}
-                            title='Xóa'
                           >
                             <Trash2 size={12} />
                           </Button>
@@ -732,41 +833,26 @@ const executeDocumentAnalysis = async (
                     {files.map((file, index) => (
                       <div
                         key={index}
-                        className='flex flex-col gap-2 rounded-lg border border-purple-600/20 bg-background p-3 transition-colors hover:bg-accent/40'
+                        className='flex flex-col gap-2 rounded-lg border border-purple-600/20 bg-background p-3'
                       >
                         <div className='flex items-center gap-2 overflow-hidden'>
                           <FileText className='size-4 shrink-0 text-purple-600' />
-                          <span className='block truncate text-xs font-medium'>
-                            {file.name}
-                          </span>
+                          <span className='block truncate text-xs font-medium'>{file.name}</span>
                         </div>
                         <div className='flex items-center justify-between border-t pt-1'>
-                          <span className='text-[10px] text-muted-foreground'>
-                            {file.size}
-                          </span>
+                          <span className='text-[10px] text-muted-foreground'>{file.size}</span>
                           <div className='flex items-center gap-1'>
                             <Button
                               size='sm'
                               variant='outline'
-                              className='h-7 border-purple-600/35 px-2.5 text-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                              className='h-7 border-purple-600/35 px-2.5 text-xs hover:border-purple-600 hover:bg-purple-600 hover:text-white'
                               onClick={() => handleStartAnalysis(file)}
                             >
                               <Sparkles className='mr-1 size-3' />
-                              {selectedFile?.name === file.name
-                                ? 'Đang chọn'
-                                : 'Phân tích'}
+                              {selectedFile?.name === file.name ? 'Đang chọn' : 'Phân tích'}
                             </Button>
-                            <a
-                              href={file.url}
-                              target='_blank'
-                              rel='noopener noreferrer'
-                            >
-                              <Button
-                                size='icon'
-                                variant='ghost'
-                                className='h-7 w-7'
-                                title='Xem / Tải'
-                              >
+                            <a href={file.url} target='_blank' rel='noopener noreferrer'>
+                              <Button size='icon' variant='ghost' className='h-7 w-7'>
                                 <ExternalLink className='size-3.5 text-muted-foreground' />
                               </Button>
                             </a>
@@ -774,7 +860,6 @@ const executeDocumentAnalysis = async (
                               size='icon'
                               variant='ghost'
                               className='h-7 w-7 text-destructive hover:bg-destructive/10'
-                              title='Xóa'
                               onClick={() => handleDeleteFile(file)}
                             >
                               <Trash2 className='size-3.5' />
@@ -789,23 +874,18 @@ const executeDocumentAnalysis = async (
             )}
           </div>
 
-          {/* Cột hiển thị kết quả phân tích AI & Khung chat hỏi đáp (Chiếm 8 cột) */}
-          <div className='flex min-h-[540px] min-w-0 flex-col rounded-xl border border-purple-600/30 bg-card p-4 shadow-xs dark:border-purple-400/30 sm:p-6 lg:col-span-8 lg:h-[680px]'>
+          {/* Cột phân tích AI */}
+          <div className='relative flex min-h-[540px] min-w-0 flex-col rounded-xl border border-purple-600/30 bg-card p-4 shadow-xs dark:border-purple-400/30 sm:p-6 lg:col-span-8 lg:h-[680px]'>
             <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
               <h2 className='flex items-center gap-2 text-base font-semibold text-purple-700 dark:text-purple-300 sm:text-lg'>
-                <Sparkles className='size-5 shrink-0' /> Trợ lý AI đọc tài liệu
-                chuyên sâu
+                <Sparkles className='size-5 shrink-0' /> Trợ lý AI đọc tài liệu chuyên sâu
               </h2>
               {selectedFile && (
-                <a
-                  href={selectedFile.url}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                >
+                <a href={selectedFile.url} target='_blank' rel='noopener noreferrer'>
                   <Button
                     size='sm'
                     variant='outline'
-                    className='h-7 gap-1 border-purple-600/35 text-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                    className='h-7 gap-1 border-purple-600/35 text-xs hover:border-purple-600 hover:bg-purple-600 hover:text-white'
                   >
                     <ExternalLink size={12} /> Mở tài liệu gốc
                   </Button>
@@ -813,213 +893,213 @@ const executeDocumentAnalysis = async (
               )}
             </div>
 
-            {selectedFile ? (
-              <p className='mb-3 truncate text-xs font-medium text-muted-foreground'>
-                Đang làm việc với:{' '}
-                <span className='font-semibold text-purple-600'>
-                  {selectedFile.name}
-                </span>
-              </p>
-            ) : (
-              <p className='mb-3 text-xs text-muted-foreground'>
-                Chọn tài liệu ở cột bên trái để AI đọc và phân tích nội dung.
-              </p>
-            )}
-
-            {/* Bộ chọn chế độ model (Nhanh / Cân bằng / Chuyên sâu) */}
-            <div className='mb-3 flex flex-wrap items-center gap-1.5'>
-              <span className='mr-1 text-[11px] font-semibold text-muted-foreground'>
-                Chế độ AI:
-              </span>
-              {AI_MODEL_MODES.map((m) => {
-                const active = selectedMode === m.id
-                return (
-                  <button
-                    key={m.id}
-                    type='button'
-                    onClick={() => setSelectedMode(m.id)}
-                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-all duration-200 ${
-                      active
-                        ? 'border-purple-600 bg-purple-600 text-white'
-                        : 'border-purple-600/30 bg-background text-foreground hover:border-purple-600 hover:bg-purple-600/10'
-                    }`}
-                    title={m.description}
-                  >
-                    {MODE_SHORT_LABELS[m.id]}
-                  </button>
-                )
-              })}
-            </div>
-
-            {selectedFile && (
-              <div className='mb-3 flex items-center gap-2 overflow-x-auto pb-2'>
-                <span className='text-[11px] font-semibold whitespace-nowrap text-muted-foreground'>
-                  Tiện ích nhanh:
-                </span>
+            {/* Khóa tính năng nếu chưa đăng ký gói trả phí */}
+            {!loadingSub && !hasPaidPlan && (
+              <div className='mb-3 flex flex-col justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs sm:flex-row sm:items-center'>
+                <div className='flex items-center gap-2'>
+                  <Lock className='size-4 shrink-0 text-amber-600' />
+                  <span>
+                    Tài khoản chưa có gói trả phí đang hoạt động. Đăng ký gói để mở 3 chế độ <strong>Nhanh / Cân bằng / Chuyên sâu</strong>.
+                  </span>
+                </div>
                 <Button
                   size='sm'
-                  variant='outline'
-                  className='h-7 shrink-0 border-purple-600/30 bg-background text-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                  onClick={() =>
-                    sendAIRequest(
-                      'Hãy tóm tắt toàn bộ ý chính cốt lõi và các chương quan trọng nhất của tài liệu này.'
-                    )
-                  }
+                  onClick={() => navigate({ to: '/pricing' as any })}
+                  className='shrink-0 bg-purple-600 text-white hover:bg-purple-700'
                 >
-                  <Sparkles size={12} className='mr-1' /> Tóm tắt nhanh
-                </Button>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  className='h-7 shrink-0 border-purple-600/30 bg-background text-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                  onClick={() =>
-                    sendAIRequest(
-                      'Hãy liệt kê các từ khóa quan trọng và giải thích ý nghĩa của từng từ khóa trong tài liệu.'
-                    )
-                  }
-                >
-                  <FileSpreadsheet size={12} className='mr-1' /> Trích xuất từ
-                  khóa
-                </Button>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  className='h-7 shrink-0 border-purple-600/30 bg-background text-xs transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                  onClick={() =>
-                    sendAIRequest(
-                      'Hãy soạn thảo 5 câu hỏi trắc nghiệm ôn tập kèm đáp án dựa trên nội dung tài liệu này.'
-                    )
-                  }
-                >
-                  <HelpCircle size={12} className='mr-1' /> Tạo câu hỏi ôn tập
+                  Kích hoạt gói
                 </Button>
               </div>
             )}
 
-            <div className='mb-4 flex-1 space-y-4 overflow-y-auto rounded-lg border border-purple-600/20 bg-background p-3 sm:p-4'>
-              {!selectedFile && (
-                <div className='flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground'>
-                  <BookOpen className='mb-2 size-12 text-purple-300' />
-                  <p className='text-sm font-medium'>
-                    Chưa chọn tài liệu nào từ thư viện.
-                  </p>
-                  <p className='mt-1 text-xs text-muted-foreground'>
-                    Hãy bấm chọn một tệp bên trái để bắt đầu phân tích cùng AI.
-                  </p>
-                </div>
-              )}
+            {/* Bộ chọn 3 chế độ model */}
+            <div className='mb-3 flex flex-wrap items-center justify-between gap-2'>
+              <div className='flex flex-wrap items-center gap-1.5'>
+                <span className='mr-1 text-[11px] font-semibold text-muted-foreground'>
+                  Chế độ AI:
+                </span>
+                {AI_MODEL_MODES.map((m) => {
+                  const active = selectedMode === m.id
+                  return (
+                    <button
+                      key={m.id}
+                      type='button'
+                      disabled={!hasPaidPlan}
+                      onClick={() => setSelectedMode(m.id)}
+                      className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-all ${
+                        !hasPaidPlan
+                          ? 'cursor-not-allowed opacity-50'
+                          : active
+                            ? 'border-purple-600 bg-purple-600 text-white'
+                            : 'border-purple-600/30 bg-background hover:border-purple-600'
+                      }`}
+                    >
+                      {MODE_SHORT_LABELS[m.id] || m.label}
+                    </button>
+                  )
+                })}
+              </div>
 
-              {chatHistory.map((chat) => (
-                <div
-                  key={chat.id}
-                  className={`max-w-full rounded-xl p-3.5 text-sm leading-relaxed break-words whitespace-pre-line shadow-2xs sm:p-4 ${
-                    chat.role === 'user'
-                      ? 'ml-4 rounded-br-none bg-purple-600 text-white sm:ml-12'
-                      : 'mr-4 rounded-bl-none border border-purple-200/60 bg-purple-50/70 text-purple-950 dark:bg-purple-950/40 dark:text-purple-200 sm:mr-12'
-                  }`}
-                >
-                  <div>{chat.text}</div>
-
-                  {/* Các nút tiện ích sau khi AI xử lý xong */}
-                  {chat.role === 'ai' && !chat.text.startsWith('⚠️') && (
-                    <div className='mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-purple-600/15 pt-2.5 text-[11px]'>
-                      <span className='text-muted-foreground'>
-                        {chat.sourceUsed === 'free_fallback'
-                          ? 'Chế độ miễn phí cơ bản'
-                          : `Chế độ ${MODE_SHORT_LABELS[chat.modeUsed || 'balanced']}`}
-                      </span>
-
-                      <div className='flex flex-wrap items-center gap-1.5'>
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='outline'
-                          className='h-6 gap-1 border-purple-600/30 bg-background px-2 text-[11px] text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                          onClick={() => handleCopyResult(chat)}
-                        >
-                          {copiedId === chat.id ? (
-                            <Check className='size-3' />
-                          ) : (
-                            <Copy className='size-3' />
-                          )}
-                          <span>
-                            {copiedId === chat.id ? 'Đã chép' : 'Copy'}
-                          </span>
-                        </Button>
-
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='outline'
-                          className='h-6 gap-1 border-purple-600/30 bg-background px-2 text-[11px] text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                          onClick={() => handleDownloadResult(chat)}
-                        >
-                          <Download className='size-3' />
-                          <span>Tải về máy</span>
-                        </Button>
-
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='outline'
-                          disabled={savingId === chat.id}
-                          className='h-6 gap-1 border-purple-600/30 bg-background px-2 text-[11px] text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
-                          onClick={() => handleSaveToStorage(chat)}
-                        >
-                          {savingId === chat.id ? (
-                            <Loader2 className='size-3 animate-spin' />
-                          ) : (
-                            <Save className='size-3' />
-                          )}
-                          <span>Lưu vào Kho</span>
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
-
-              {analyzing && (
-                <div className='flex items-center gap-2 p-2 text-xs text-muted-foreground'>
-                  <Loader2 className='size-4 animate-spin text-purple-600' />
-                  <span>
-                    AI đang đọc tài liệu và phản hồi yêu cầu của bạn...
-                  </span>
+              {selectedFile && !selectedFile.isImage && (
+                <div className='flex items-center gap-1.5 text-[11px]'>
+                  <span className='text-muted-foreground'>Phân đoạn:</span>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={chunkIndex === 0 || analyzing}
+                    onClick={() => {
+                      const next = Math.max(0, chunkIndex - 1)
+                      setChunkIndex(next)
+                      executeDocumentAnalysis(selectedFile, 'Tiếp tục phân tích phân đoạn trước.', true, next)
+                    }}
+                  >
+                    Trước
+                  </Button>
+                  <span className='font-semibold'>#{chunkIndex + 1}</span>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={analyzing}
+                    onClick={() => {
+                      const next = chunkIndex + 1
+                      setChunkIndex(next)
+                      executeDocumentAnalysis(selectedFile, 'Đọc tiếp phân đoạn nặng kế tiếp và tổng hợp.', true, next)
+                    }}
+                  >
+                    Kế tiếp
+                  </Button>
                 </div>
               )}
             </div>
 
-            {/* Form nhập câu hỏi & nút Gửi cân bằng trên mọi màn hình */}
-            {selectedFile && (
-              <form
-                onSubmit={handleSendPrompt}
-                className='mt-auto flex w-full items-center gap-2'
-              >
-                <input
-                  type='text'
-                  placeholder='Nhập câu hỏi cho AI về tài liệu này...'
-                  value={userPrompt}
-                  onChange={(e) => setUserPrompt(e.target.value)}
-                  className='h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3.5 text-sm focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-hidden'
-                />
+            {/* Câu lệnh nhanh */}
+            {selectedFile && hasPaidPlan && (
+              <div className='mb-3 flex flex-wrap gap-1.5'>
                 <Button
-                  type='submit'
+                  type='button'
+                  size='sm'
                   variant='outline'
-                  className='h-10 shrink-0 gap-1.5 border-purple-600/40 bg-background px-4 text-sm font-medium text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                  className='h-7 gap-1 text-xs'
                   disabled={analyzing}
+                  onClick={() => sendAIRequest('Tóm tắt nhanh các ý chính và kết luận.')}
                 >
-                  <Send size={15} />
-                  <span>Gửi</span>
+                  <FileSpreadsheet className='size-3.5' /> Tóm tắt nhanh
                 </Button>
-              </form>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 gap-1 text-xs'
+                  disabled={analyzing}
+                  onClick={() => sendAIRequest('Trích xuất từ khóa, thuật ngữ và thực thể quan trọng.')}
+                >
+                  <BookOpen className='size-3.5' /> Trích xuất từ khóa
+                </Button>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 gap-1 text-xs'
+                  disabled={analyzing}
+                  onClick={() => sendAIRequest('Tạo bộ câu hỏi ôn tập kèm đáp án giải thích.')}
+                >
+                  <HelpCircle className='size-3.5' /> Tạo câu hỏi ôn tập
+                </Button>
+              </div>
             )}
+
+            {/* Lịch sử phân tích */}
+            <div className='mb-3 flex-1 space-y-3 overflow-y-auto rounded-lg border bg-muted/30 p-3'>
+              {analyzing && (
+                <div className='flex items-center gap-2 text-xs text-purple-600'>
+                  <Loader2 className='size-4 animate-spin' /> Đang đọc & phân tích tài liệu...
+                </div>
+              )}
+
+              {chatHistory.length === 0 && !analyzing ? (
+                <p className='text-xs text-muted-foreground'>
+                  {hasPaidPlan
+                    ? 'Chọn một tài liệu bên trái để bắt đầu phân tích.'
+                    : 'Vui lòng đăng ký gói cước để sử dụng phân tích tài liệu AI.'}
+                </p>
+              ) : (
+                chatHistory.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`rounded-lg p-3 text-xs sm:text-sm ${
+                      msg.role === 'user'
+                        ? 'ml-8 bg-purple-600 text-white'
+                        : 'border bg-background text-foreground'
+                    }`}
+                  >
+                    <div className='whitespace-pre-wrap'>{msg.text}</div>
+                    {msg.role === 'ai' && (
+                      <div className='mt-2 flex flex-wrap items-center gap-1.5 border-t pt-2'>
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='ghost'
+                          className='h-6 gap-1 px-2 text-[11px]'
+                          onClick={() => handleCopyResult(msg)}
+                        >
+                          {copiedId === msg.id ? <Check className='size-3' /> : <Copy className='size-3' />}
+                          Sao chép
+                        </Button>
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='ghost'
+                          className='h-6 gap-1 px-2 text-[11px]'
+                          onClick={() => handleDownloadResult(msg)}
+                        >
+                          <Download className='size-3' /> Tải .txt
+                        </Button>
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='ghost'
+                          className='h-6 gap-1 px-2 text-[11px]'
+                          disabled={savingId === msg.id}
+                          onClick={() => handleSaveToStorage(msg)}
+                        >
+                          <Save className='size-3' /> Lưu vào Kho
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Form hỏi đáp */}
+            <form onSubmit={handleSendPrompt} className='flex gap-2'>
+              <input
+                type='text'
+                value={userPrompt}
+                onChange={(e) => setUserPrompt(e.target.value)}
+                disabled={!selectedFile || analyzing || !hasPaidPlan}
+                placeholder={
+                  !hasPaidPlan
+                    ? 'Đăng ký gói cước để mở khóa hỏi đáp tài liệu...'
+                    : 'Nhập câu hỏi hoặc yêu cầu xử lý tệp này...'
+                }
+                className='h-10 flex-1 rounded-md border bg-background px-3 text-sm outline-none focus:border-purple-600'
+              />
+              <Button
+                type='submit'
+                disabled={!selectedFile || analyzing || !hasPaidPlan || !userPrompt.trim()}
+                className='h-10 gap-1.5 bg-purple-600 text-white hover:bg-purple-700'
+              >
+                <Send className='size-4' /> Gửi
+              </Button>
+            </form>
           </div>
         </div>
       </Main>
     </>
   )
 }
-
-export const Route = createFileRoute('/_authenticated/storage')({
-  component: StoragePage,
-})
