@@ -156,7 +156,6 @@ function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
   return isActiveStatus && isPaidPlan
 }
 
-// Trích xuất text an toàn cho file lớn (hỗ trợ Range chunk cho file tới 2GB, tránh sập RAM)
 async function extractFileContentForAI(
   file: FileItem,
   maxChars: number,
@@ -178,7 +177,7 @@ async function extractFileContentForAI(
     }
   }
 
-  const chunkSizeBytes = 2 * 1024 * 1024 // Đọc tối đa 2MB mỗi lượt để giữ trình duyệt mượt với file 500MB-2GB
+  const chunkSizeBytes = 2 * 1024 * 1024
   const startByte = chunkIndex * chunkSizeBytes
   const endByte = startByte + chunkSizeBytes - 1
 
@@ -200,7 +199,6 @@ async function extractFileContentForAI(
       ? Number(totalHeader.split('/').pop()) || file.sizeBytes || arrayBuffer.byteLength
       : file.sizeBytes || arrayBuffer.byteLength
 
-    // Nếu là .docx (ZIP chứa XML): lọc chuỗi text readable thay vì in rác PK...
     if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
       const decoder = new TextDecoder('utf-8', { fatal: false })
       const raw = decoder.decode(arrayBuffer)
@@ -210,7 +208,7 @@ async function extractFileContentForAI(
         .replace(/\s{2,}/g, ' ')
         .trim()
 
-      const note = `Tệp nhị phân ${ext} (${formatBytes(totalSize)}), cửa sổ đọc byte ${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}. Khuyên dùng parser chuyên biệt ở backend nếu tài liệu nén/mã hóa nặng.`
+      const note = `Tệp nhị phân ${ext} (${formatBytes(totalSize)}), cửa sổ đọc byte ${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}.`
       return {
         content: readable.slice(0, maxChars),
         note,
@@ -225,7 +223,7 @@ async function extractFileContentForAI(
 
     const note =
       totalSize > chunkSizeBytes
-        ? `Tệp lớn (${formatBytes(totalSize)}) — đang đọc phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
+        ? `Tệp lớn (${formatBytes(totalSize)}) — phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
         : `Tệp ${formatBytes(totalSize)}.`
 
     return {
@@ -267,7 +265,6 @@ function StoragePage() {
 
   const hasPaidPlan = isPaidSubscriptionActive(subscription)
 
-  // Hỗ trợ nâng tới 2GB+ nếu gói của user cấu hình cao hơn
   const storageQuotaGb = subscription?.storageQuotaGb
     ? Number(subscription.storageQuotaGb)
     : 1
@@ -893,7 +890,6 @@ function StoragePage() {
               )}
             </div>
 
-            {/* Khóa tính năng nếu chưa đăng ký gói trả phí */}
             {!loadingSub && !hasPaidPlan && (
               <div className='mb-3 flex flex-col justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs sm:flex-row sm:items-center'>
                 <div className='flex items-center gap-2'>
@@ -934,7 +930,7 @@ function StoragePage() {
                             : 'border-purple-600/30 bg-background hover:border-purple-600'
                       }`}
                     >
-                      {MODE_SHORT_LABELS[m.id] || m.label}
+                      {MODE_SHORT_LABELS[m.id] || m.name}
                     </button>
                   )
                 })}
@@ -976,7 +972,6 @@ function StoragePage() {
               )}
             </div>
 
-            {/* Câu lệnh nhanh */}
             {selectedFile && hasPaidPlan && (
               <div className='mb-3 flex flex-wrap gap-1.5'>
                 <Button
@@ -1012,7 +1007,6 @@ function StoragePage() {
               </div>
             )}
 
-            {/* Lịch sử phân tích */}
             <div className='mb-3 flex-1 space-y-3 overflow-y-auto rounded-lg border bg-muted/30 p-3'>
               {analyzing && (
                 <div className='flex items-center gap-2 text-xs text-purple-600'>
@@ -1075,7 +1069,6 @@ function StoragePage() {
               )}
             </div>
 
-            {/* Form hỏi đáp */}
             <form onSubmit={handleSendPrompt} className='flex gap-2'>
               <input
                 type='text'
