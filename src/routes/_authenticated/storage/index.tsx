@@ -31,7 +31,6 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 
-// Import Firebase chuẩn từ dự án
 import { storage, auth } from '@/firebase'
 import {
   ref,
@@ -44,7 +43,6 @@ import {
   type StorageReference,
 } from 'firebase/storage'
 
-// Import hệ thống Gói cước & Quota
 import {
   AI_MODEL_MODES,
   type AiModelModeId,
@@ -90,7 +88,7 @@ interface TempDocCacheEntry {
   extractionNote: string
   usableText: boolean
   cachedAt: number
-  answers: Record<string, string> // key: `${mode}:${promptHash}`
+  answers: Record<string, string>
 }
 
 const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
@@ -99,7 +97,6 @@ const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
   deep: 'Chuyên sâu',
 }
 
-// Danh sách model đồng bộ theo OpenRouter đang chạy ở sinhHAI
 const OPENROUTER_MODELS_BY_MODE: Record<AiModelModeId, string[]> = {
   economy: [
     (import.meta.env.VITE_OPENROUTER_MODEL_ECONOMY || '').trim(),
@@ -146,8 +143,8 @@ const TEXT_EXTS = new Set([
   '.py',
 ])
 
-const TEMP_CACHE_PREFIX = 'sinhhai_storage_temp_v1:'
-const TEMP_CACHE_TTL_MS = 24 * 60 * 60 * 1000 // 24 giờ
+const TEMP_CACHE_PREFIX = 'sinhhai_storage_temp_v2:'
+const TEMP_CACHE_TTL_MS = 24 * 60 * 60 * 1000
 
 function getFileExt(name: string): string {
   const idx = name.lastIndexOf('.')
@@ -209,14 +206,13 @@ function readTempCache(key: string): TempDocCacheEntry | null {
 function writeTempCache(entry: TempDocCacheEntry): void {
   if (typeof window === 'undefined') return
   try {
-    // Giới hạn kích thước lưu localStorage để không tràn quota trình duyệt
     const safeEntry: TempDocCacheEntry = {
       ...entry,
       extractedText: entry.extractedText.slice(0, 60000),
     }
     window.localStorage.setItem(entry.key, JSON.stringify(safeEntry))
   } catch {
-    // Bỏ qua nếu đầy bộ nhớ tạm localStorage
+    // Bỏ qua nếu đầy localStorage
   }
 }
 
@@ -239,7 +235,6 @@ function clearTempCacheForFile(file: FileItem): void {
   }
 }
 
-// Tải buffer an toàn: thử Range trước cho file lớn, fallback GET nếu CORS từ chối Range
 async function fetchBufferWithFallback(
   url: string,
   startByte: number,
@@ -279,8 +274,84 @@ async function fetchBufferWithFallback(
   }
 }
 
+// Giải nén DEFLATE thô bằng DecompressionStream (hỗ trợ DOCX / XLSX / PPTX không cần thư viện ngoài)
+async function inflateRawDeflate(bytes: Uint8Array): Promise<string> {
+  if (typeof DecompressionStream === 'undefined') return ''
+  try {
+    const ds = new DecompressionStream('deflate-raw')
+    const writer = ds.writable.getWriter()
+    await writer.write(bytes)
+    await writer.close()
+    const buf = await new Response(ds.readable).arrayBuffer()
+    return new TextDecoder('utf-8', { fatal: false }).decode(buf)
+  } catch {
+    return ''
+  }
+}
+
+function parseXmlText(xml: string): string {
+  return xml
+    .replace(/<\/(?:w:p|a:p|row|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+// Đọc nhanh các entry XML bên trong file ZIP của Office (.docx, .xlsx, .pptx)
+async function extractZipOfficeText(buffer: ArrayBuffer): Promise<string> {
+  const view = new DataView(buffer)
+  const bytes = new Uint8Array(buffer)
+  const chunks: string[] = []
+  let offset = 0
+
+  while (offset + 30 < view.byteLength) {
+    const sig = view.getUint32(offset, true)
+    if (sig !== 0x04034b50) break
+
+    const method = view.getUint16(offset + 8, true)
+    const compSize = view.getUint32(offset + 18, true)
+    const nameLen = view.getUint16(offset + 26, true)
+    const extraLen = view.getUint16(offset + 28, true)
+
+    const nameStart = offset + 30
+    const nameEnd = nameStart + nameLen
+    const dataStart = nameEnd + extraLen
+    const dataEnd = dataStart + compSize
+    if (dataEnd > view.byteLength) break
+
+    const fileName = new TextDecoder().decode(bytes.slice(nameStart, nameEnd))
+    const isTargetXml =
+      fileName === 'word/document.xml' ||
+      fileName === 'xl/sharedStrings.xml' ||
+      /^ppt\/slides\/slide\d+\.xml$/i.test(fileName)
+
+    if (isTargetXml) {
+      const payload = bytes.slice(dataStart, dataEnd)
+      let xml = ''
+      if (method === 0) {
+        xml = new TextDecoder('utf-8', { fatal: false }).decode(payload)
+      } else if (method === 8) {
+        xml = await inflateRawDeflate(payload)
+      }
+      if (xml) {
+        const parsed = parseXmlText(xml)
+        if (parsed) chunks.push(parsed)
+      }
+    }
+
+    offset = dataEnd
+  }
+
+  return chunks.join('\n\n').trim()
+}
+
 function decodeRtfToPlainText(rawRtf: string): string {
-  // Bỏ phần bảng font/color/stylesheet đầu file RTF nếu có
   const bodyStart = rawRtf.search(/\\pard|\\sectd|\\plain/i)
   const source = bodyStart > 0 ? rawRtf.slice(bodyStart) : rawRtf
 
@@ -306,42 +377,35 @@ function decodeRtfToPlainText(rawRtf: string): string {
     .trim()
 }
 
-function extractReadableOfficeText(buffer: ArrayBuffer): string {
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const raw = decoder.decode(buffer)
+function extractPdfReadableText(buffer: ArrayBuffer): string {
+  const raw = new TextDecoder('latin1').decode(buffer)
+  const parts: string[] = []
 
-  const xmlMatches = Array.from(
-    raw.matchAll(/<(?:w:t|t)[^>]*>([^<]+)<\/(?:w:t|t)>/g)
-  )
-  if (xmlMatches.length > 0) {
-    return xmlMatches
-      .map((m) => m[1])
-      .join(' ')
-      .replace(/\s{2,}/g, ' ')
-      .trim()
+  const textBlocks = raw.matchAll(/\(([^()\\]{2,200})\)/g)
+  for (const m of textBlocks) {
+    const candidate = m[1].replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF]/g, ' ').trim()
+    if (candidate.length >= 2) parts.push(candidate)
   }
 
-  return raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
+  return parts.join(' ').replace(/\s{2,}/g, ' ').trim()
 }
 
 function isMostlyBinaryNoise(text: string): boolean {
   const trimmed = text.trim()
-  if (trimmed.length < 40) return true
+  if (trimmed.length < 30) return true
   const hasPdfStream =
     trimmed.includes('endstream') ||
     trimmed.includes('obj <<') ||
     trimmed.includes('%PDF-')
   const hasRtfHeaderOnly =
-    trimmed.includes('fonttbl') && !/[a-zA-ZÀ-ỹ]{4,}\s+[a-zA-ZÀ-ỹ]{4,}/.test(trimmed)
+    trimmed.includes('fonttbl') &&
+    !/[a-zA-ZÀ-ỹ]{4,}\s+[a-zA-ZÀ-ỹ]{4,}/.test(trimmed)
 
-  const words = trimmed.split(/\s+/).filter((w) => /[a-zA-ZÀ-ỹ]{2,}/.test(w))
-  const readableRatio = words.length / Math.max(1, trimmed.split(/\s+/).length)
+  const tokens = trimmed.split(/\s+/)
+  const words = tokens.filter((w) => /[a-zA-ZÀ-ỹ]{2,}/.test(w))
+  const readableRatio = words.length / Math.max(1, tokens.length)
 
-  return (hasPdfStream && readableRatio < 0.35) || hasRtfHeaderOnly || readableRatio < 0.18
+  return (hasPdfStream && readableRatio < 0.35) || hasRtfHeaderOnly || readableRatio < 0.16
 }
 
 async function extractFileContentForAI(
@@ -359,7 +423,7 @@ async function extractFileContentForAI(
   if (IMAGE_EXTS.has(ext)) {
     return {
       content: '',
-      note: `Tệp hình ảnh (${ext || 'image'}) — phân tích trực tiếp qua vision.`,
+      note: `Hình ảnh (${ext || 'image'}) · phân tích trực tiếp`,
       fetchFailed: false,
       usableText: true,
     }
@@ -368,7 +432,7 @@ async function extractFileContentForAI(
   if (MEDIA_EXTS.has(ext)) {
     return {
       content: '',
-      note: `Tệp đa phương tiện (${ext}, ${file.size}).`,
+      note: `Đa phương tiện (${ext}, ${file.size})`,
       fetchFailed: false,
       usableText: false,
     }
@@ -387,51 +451,60 @@ async function extractFileContentForAI(
   if (!buffer) {
     return {
       content: '',
-      note: `Không tải được tệp từ Storage (${error || 'CORS blocked'}).`,
+      note: `Không tải được tệp (${error || 'CORS'})`,
       fetchFailed: true,
       usableText: false,
     }
   }
 
   if (ext === '.rtf') {
-    const decoder = new TextDecoder('utf-8', { fatal: false })
-    const rawRtf = decoder.decode(buffer)
+    const rawRtf = new TextDecoder('utf-8', { fatal: false }).decode(buffer)
     const plain = decodeRtfToPlainText(rawRtf)
-    const usable = !isMostlyBinaryNoise(plain)
     return {
       content: plain.slice(0, maxChars),
-      note: `RTF (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`,
+      note: `RTF (${formatBytes(totalSize)}) · #${chunkIndex + 1}`,
       fetchFailed: false,
-      usableText: usable,
+      usableText: !isMostlyBinaryNoise(plain),
     }
   }
 
-  if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
-    const readable = extractReadableOfficeText(buffer)
-    const usable = !isMostlyBinaryNoise(readable)
+  if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx') {
+    const zipText = await extractZipOfficeText(buffer)
+    const fallbackXml = parseXmlText(
+      new TextDecoder('utf-8', { fatal: false }).decode(buffer)
+    )
+    const combined = zipText || fallbackXml
     return {
-      content: readable.slice(0, maxChars),
-      note: `${ext.toUpperCase()} (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`,
+      content: combined.slice(0, maxChars),
+      note: `${ext.toUpperCase()} (${formatBytes(totalSize)}) · #${chunkIndex + 1}`,
       fetchFailed: false,
-      usableText: usable,
+      usableText: !isMostlyBinaryNoise(combined),
     }
   }
 
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const text = decoder.decode(buffer)
+  if (ext === '.pdf') {
+    const pdfText = extractPdfReadableText(buffer)
+    return {
+      content: pdfText.slice(0, maxChars),
+      note: `PDF (${formatBytes(totalSize)}) · #${chunkIndex + 1}`,
+      fetchFailed: false,
+      usableText: !isMostlyBinaryNoise(pdfText),
+    }
+  }
+
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer)
   const cleaned = TEXT_EXTS.has(ext)
     ? text
     : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
 
-  const usable = cleaned.trim().length >= 10
   return {
     content: cleaned.trim().slice(0, maxChars),
     note:
       totalSize > chunkSizeBytes
-        ? `Tệp lớn (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`
+        ? `Tệp lớn (${formatBytes(totalSize)}) · #${chunkIndex + 1}`
         : `Tệp ${formatBytes(totalSize)}`,
     fetchFailed: false,
-    usableText: usable,
+    usableText: cleaned.trim().length >= 10,
   }
 }
 
@@ -461,8 +534,7 @@ function StoragePage() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
 
-  // Bộ nhớ tạm RAM (nhanh nhất trong phiên làm việc, không tốn token)
-  const memoryCacheRef = useRef>(new Map())
+  const memoryCacheRef = useRef<Record<string, TempDocCacheEntry>>({})
 
   const hasPaidPlan = isPaidSubscriptionActive(subscription)
   const storageQuotaGb = subscription?.storageQuotaGb
@@ -483,12 +555,12 @@ function StoragePage() {
     const key = buildTempCacheKey(file, currentChunk)
 
     if (!forceRefresh) {
-      const memHit = memoryCacheRef.current.get(key)
+      const memHit = memoryCacheRef.current[key]
       if (memHit) return memHit
 
       const diskHit = readTempCache(key)
       if (diskHit) {
-        memoryCacheRef.current.set(key, diskHit)
+        memoryCacheRef.current[key] = diskHit
         return diskHit
       }
     }
@@ -509,7 +581,7 @@ function StoragePage() {
       answers: {},
     }
 
-    memoryCacheRef.current.set(key, entry)
+    memoryCacheRef.current[key] = entry
     writeTempCache(entry)
     return entry
   }
@@ -645,7 +717,7 @@ function StoragePage() {
     currentChunk: number,
     forceRefresh = false
   ): Promise<{ text: string; fromCache: boolean }> => {
-    const maxChars = mode === 'deep' ? 36000 : mode === 'balanced' ? 22000 : 12000
+    const maxChars = mode === 'deep' ? 40000 : mode === 'balanced' ? 24000 : 12000
     const cacheEntry = await getOrCreateTempCache(
       file,
       currentChunk,
@@ -653,22 +725,18 @@ function StoragePage() {
       forceRefresh
     )
 
-    setCacheStatusLabel(
-      `${cacheEntry.extractionNote} · Bộ nhớ tạm sẵn sàng`
-    )
+    setCacheStatusLabel(`${cacheEntry.extractionNote} · Bộ nhớ tạm 24h`)
 
     const answerKey = `${mode}:${hashText(promptText.trim().toLowerCase())}`
     if (!forceRefresh && cacheEntry.answers[answerKey]) {
       return { text: cacheEntry.answers[answerKey], fromCache: true }
     }
 
-    // Chặn trả lời giả lập nếu file không phải ảnh và không bóc được văn bản đọc hiểu
     if (!file.isImage && !cacheEntry.usableText) {
       return {
         text:
-          `⚠️ Chưa đọc được nội dung văn bản rõ ràng từ "${file.name}" (${cacheEntry.extractionNote}). ` +
-          `Hệ thống đã tắt chế độ suy đoán từ tên file để tránh trả lời sai/giả lập. ` +
-          `Bạn có thể thử chuyển sang phân đoạn kế tiếp, hoặc bật endpoint đọc file gốc/OCR ở server.`,
+          `⚠️ Chưa trích xuất được văn bản đọc hiểu từ "${file.name}" (${cacheEntry.extractionNote}). ` +
+          `Hệ thống đã chặn trả lời suy đoán từ tên file. Thử chuyển phân đoạn kế tiếp hoặc bấm Làm mới cache.`,
         fromCache: false,
       }
     }
@@ -697,7 +765,7 @@ function StoragePage() {
 
     const instruction = file.isImage
       ? `Phân tích trực tiếp hình ảnh "${file.name}" theo yêu cầu: ${promptText}`
-      : `Tệp: "${file.name}" (${cacheEntry.extractionNote}).\nNội dung từ bộ nhớ tạm:\n"""\n${cacheEntry.extractedText.slice(0, maxChars)}\n"""\n\nYêu cầu: ${promptText}`
+      : `Tệp: "${file.name}" (${cacheEntry.extractionNote}).\nNội dung trích xuất:\n"""\n${cacheEntry.extractedText.slice(0, maxChars)}\n"""\n\nYêu cầu: ${promptText}`
 
     userContent.push({ type: 'text', text: instruction })
 
@@ -742,8 +810,8 @@ function StoragePage() {
           const content = data?.choices?.[0]?.message?.content?.trim()
           if (content) {
             cacheEntry.answers[answerKey] = content
-            memoryCacheRef.current.set(cacheEntry.key, cacheEntry)
-            writeTempCache(cacheEntry)
+            memoryCacheRef.current[cacheEntry.key] = cacheEntry
+            writeTempCache(entryOrSave(cacheEntry))
             return { text: content, fromCache: false }
           }
         }
@@ -757,6 +825,10 @@ function StoragePage() {
     }
 
     throw new Error(lastErrorMessage)
+  }
+
+  function entryOrSave(entry: TempDocCacheEntry): TempDocCacheEntry {
+    return entry
   }
 
   const executeDocumentAnalysis = async (
@@ -828,7 +900,6 @@ function StoragePage() {
         forceRefresh
       )
 
-      // Chỉ trừ credit khi gọi model thật (không trừ khi đọc lại từ bộ nhớ tạm)
       if (!result.fromCache) {
         await consumeAiCredits(
           currentUser.uid,
@@ -1021,7 +1092,6 @@ function StoragePage() {
         )}
 
         <div className='grid min-w-0 flex-1 grid-cols-1 items-start gap-6 lg:grid-cols-12'>
-          {/* Cột danh sách file */}
           <div className='flex min-h-[420px] min-w-0 flex-col rounded-xl border border-purple-600/30 bg-card p-4 shadow-xs dark:border-purple-400/30 sm:p-5 lg:col-span-4 lg:h-[680px]'>
             <div className='mb-3 flex items-center justify-between border-b pb-2'>
               <h2 className='flex items-center gap-2 text-base font-semibold'>
@@ -1151,7 +1221,6 @@ function StoragePage() {
             )}
           </div>
 
-          {/* Cột phân tích AI */}
           <div className='relative flex min-h-[540px] min-w-0 flex-col rounded-xl border border-purple-600/30 bg-card p-4 shadow-xs dark:border-purple-400/30 sm:p-6 lg:col-span-8 lg:h-[680px]'>
             <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
               <h2 className='flex items-center gap-2 text-base font-semibold text-purple-700 dark:text-purple-300 sm:text-lg'>
@@ -1211,7 +1280,6 @@ function StoragePage() {
               </div>
             )}
 
-            {/* Bộ chọn 3 chế độ model */}
             <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
               <div className='flex flex-wrap items-center gap-1.5'>
                 <span className='mr-1 text-[11px] font-semibold text-muted-foreground'>
