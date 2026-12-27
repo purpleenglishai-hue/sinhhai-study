@@ -25,6 +25,7 @@ export interface StorageFileItem {
   url: string
   size: string
   sizeBytes?: number
+  mimeType?: string
   fullPath: string
   isImage: boolean
   isAudioOrVideo: boolean
@@ -64,6 +65,10 @@ function toAsciiIdempotencyKey(raw: string): string {
   return `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+function sanitizeStorageFileName(name: string): string {
+  return name.replace(/[\\/]/g, '_').trim() || 'file'
+}
+
 export async function listUserStorageFiles(
   uid: string,
   quotaGbLabel: number
@@ -86,6 +91,7 @@ export async function listUserStorageFiles(
         url,
         size: sizeBytes ? formatBytes(sizeBytes) : `Hạn mức ${quotaGbLabel} GB`,
         sizeBytes,
+        mimeType: meta?.contentType || undefined,
         fullPath: itemRef.fullPath,
         isImage: IMAGE_EXTS.has(ext),
         isAudioOrVideo: MEDIA_EXTS.has(ext),
@@ -100,12 +106,18 @@ export function uploadUserStorageFile(
   file: File,
   onProgress: (pct: number) => void
 ): Promise<void> {
-  const storageRef = ref(storage, `documents/${uid}/${Date.now()}_${file.name}`)
-  const task = uploadBytesResumable(storageRef, file)
+  const safeName = sanitizeStorageFileName(file.name)
+  const storageRef = ref(storage, `documents/${uid}/${Date.now()}_${safeName}`)
+  const task = uploadBytesResumable(storageRef, file, {
+    contentType: file.type || undefined,
+  })
   return new Promise((resolve, reject) => {
     task.on(
       'state_changed',
-      (snap) => onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
+      (snap) => {
+        const total = snap.totalBytes || file.size || 1
+        onProgress(Math.round((snap.bytesTransferred / total) * 100))
+      },
       (err) => reject(err),
       () => resolve()
     )
@@ -149,6 +161,7 @@ export async function analyzeStorageFileViaBackend(params: {
             url: params.file.url,
             ext: params.file.ext,
             sizeBytes: params.file.sizeBytes,
+            mimeType: params.file.mimeType,
           }
         : undefined,
     }),
@@ -159,8 +172,9 @@ export async function analyzeStorageFileViaBackend(params: {
   try {
     data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {}
   } catch {
+    const snippet = rawText.replace(/\s+/g, ' ').slice(0, 140)
     throw new Error(
-      `API không trả JSON (HTTP ${res.status}). Kiểm tra route Cloudflare Pages Functions /api/storage/analyze.`
+      `API không trả JSON (HTTP ${res.status}): ${snippet || 'Phản hồi rỗng'}`
     )
   }
 
@@ -201,7 +215,7 @@ export async function exportNoteToStorage(
   suffix = 'da-sua-AI'
 ): Promise<string> {
   const baseName = sourceFileName.replace(/\.[^/.]+$/, '')
-  const fileName = `${baseName}-${suffix}.md`
+  const fileName = `${sanitizeStorageFileName(baseName)}-${suffix}.md`
   const storageRef = ref(storage, `documents/${uid}/${Date.now()}_${fileName}`)
   await uploadBytes(storageRef, new Blob([content], { type: 'text/markdown;charset=utf-8' }))
   return fileName
