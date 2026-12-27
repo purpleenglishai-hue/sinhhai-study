@@ -137,55 +137,64 @@ export async function analyzeStorageFileViaBackend(params: {
   file?: StorageFileItem
 }): Promise<{ text: string; provider: 'gemini' | 'openrouter'; modelUsed: string }> {
   const user = auth.currentUser
-  if (!user) throw new Error('Chưa đăng nhập')
+  if (!user) throw new Error('Vui lòng đăng nhập lại.')
   const idToken = await user.getIdToken()
   const safeKey = toAsciiIdempotencyKey(params.idempotencyKey)
 
-  const res = await fetch('/api/storage/analyze', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      'X-Idempotency-Key': safeKey,
-    },
-    body: JSON.stringify({
-      idempotencyKey: safeKey,
-      mode: params.mode,
-      prompt: params.prompt,
-      forceRefresh: params.forceRefresh,
-      history: params.history,
-      file: params.file
-        ? {
-            name: params.file.name,
-            fullPath: params.file.fullPath,
-            url: params.file.url,
-            ext: params.file.ext,
-            sizeBytes: params.file.sizeBytes,
-            mimeType: params.file.mimeType,
-          }
-        : undefined,
-    }),
-  })
+  let res: Response
+  try {
+    res = await fetch('/api/storage/analyze', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+        'X-Idempotency-Key': safeKey,
+      },
+      body: JSON.stringify({
+        idempotencyKey: safeKey,
+        mode: params.mode,
+        prompt: params.prompt,
+        forceRefresh: params.forceRefresh,
+        history: params.history,
+        file: params.file
+          ? {
+              name: params.file.name,
+              fullPath: params.file.fullPath,
+              url: params.file.url,
+              ext: params.file.ext,
+              sizeBytes: params.file.sizeBytes,
+              mimeType: params.file.mimeType,
+            }
+          : undefined,
+      }),
+    })
+  } catch {
+    throw new Error('Không thể kết nối máy chủ phân tích, vui lòng thử lại.')
+  }
 
   const rawText = await res.text()
   let data: Record<string, unknown> = {}
   try {
     data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {}
   } catch {
-    const snippet = rawText.replace(/\s+/g, ' ').slice(0, 140)
     throw new Error(
-      `API không trả JSON (HTTP ${res.status}): ${snippet || 'Phản hồi rỗng'}`
+      res.status === 502 || res.status === 504
+        ? 'Máy chủ phân tích đang bận, vui lòng thử lại.'
+        : 'Dịch vụ phân tích tạm gián đoạn, vui lòng thử lại.'
     )
   }
 
   if (!res.ok) {
-    throw new Error(String(data?.error || `HTTP ${res.status}`))
+    const serverMsg = String(data?.error || '').trim()
+    if (!serverMsg || serverMsg.includes('<') || serverMsg.length > 180) {
+      throw new Error('Không thể xử lý tài liệu lúc này, vui lòng thử lại.')
+    }
+    throw new Error(serverMsg)
   }
 
   return data as { text: string; provider: 'gemini' | 'openrouter'; modelUsed: string }
 }
 
-// Lưu nháp/chỉnh sửa vào Firestore (để user sửa nhiều lần không tốn file rác)
 export async function saveStorageDraftNote(note: StorageDraftNote): Promise<void> {
   await setDoc(
     doc(db, 'users', note.userId, 'storage_notes', note.id),
@@ -207,7 +216,6 @@ export async function loadStorageDraftNotes(
     .slice(0, 20)
 }
 
-// Xuất bản bản đã sửa thành file mới trong Firebase Storage
 export async function exportNoteToStorage(
   uid: string,
   sourceFileName: string,
