@@ -136,7 +136,6 @@ export function useStorageWorkspace() {
         message: 'Tính năng AI kho dữ liệu chỉ mở cho tài khoản gói trả phí.',
         suggestAddon: true,
       })
-      toast.error('Vui lòng đăng ký gói cước để mở khóa AI.')
       return
     }
 
@@ -210,9 +209,11 @@ export function useStorageWorkspace() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lỗi phân tích'
       if (selectedFilePathRef.current === targetPath) {
-        setMessages((prev) => [...prev, { id: `${Date.now()}-err`, role: 'ai', text: `⚠️ ${msg}` }])
+        setMessages((prev) => [
+          ...prev,
+          { id: `${Date.now()}-err`, role: 'ai', text: `⚠️ ${msg}` },
+        ])
       }
-      toast.error(msg)
     } finally {
       inFlightKeyRef.current = null
       setAnalyzing(false)
