@@ -46,6 +46,19 @@ function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
   )
 }
 
+function draftsToMessages(notes: StorageDraftNote[]): StorageChatMessage[] {
+  return [...notes]
+    .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
+    .map((n) => ({
+      id: n.id,
+      role: 'ai' as const,
+      text: n.content,
+      modeUsed: n.modeUsed,
+      modelUsed: n.modelUsed,
+      provider: n.provider,
+    }))
+}
+
 export function useStorageWorkspace() {
   const navigate = useNavigate()
   const [currentUser, setCurrentUser] = useState(auth.currentUser)
@@ -63,6 +76,7 @@ export function useStorageWorkspace() {
   const [quotaNotice, setQuotaNotice] = useState<{ message: string; suggestAddon: boolean } | null>(null)
 
   const inFlightKeyRef = useRef<string | null>(null)
+  const selectedFilePathRef = useRef<string | null>(null)
 
   const hasPaidPlan = isPaidSubscriptionActive(subscription)
   const storageQuotaGb = subscription?.storageQuotaGb ? Number(subscription.storageQuotaGb) : 1
@@ -80,6 +94,9 @@ export function useStorageWorkspace() {
         setSubscription(null)
         setFiles([])
         setSelectedFile(null)
+        selectedFilePathRef.current = null
+        setMessages([])
+        setDraftNotes([])
         return
       }
       const sub = await getUserSubscription(user.uid)
@@ -92,17 +109,17 @@ export function useStorageWorkspace() {
 
   const handleSelectFile = async (file: StorageFileItem) => {
     setSelectedFile(file)
+    selectedFilePathRef.current = file.fullPath
+    setQuotaNotice(null)
     setMessages([])
+    setDraftNotes([])
+
     if (currentUser?.uid) {
       const notes = await loadStorageDraftNotes(currentUser.uid, file.fullPath).catch(() => [])
+      if (selectedFilePathRef.current !== file.fullPath) return
       setDraftNotes(notes)
+      setMessages(draftsToMessages(notes))
     }
-    await runAnalyze(
-      file,
-      'Tóm tắt cấu trúc, ý chính, số liệu quan trọng và đầu việc có thật trong tài liệu.',
-      false,
-      false
-    )
   }
 
   const runAnalyze = async (
@@ -111,7 +128,9 @@ export function useStorageWorkspace() {
     appendUserMsg: boolean,
     forceRefresh = false
   ) => {
-    if (!currentUser?.uid || analyzing) return
+    const trimmedPrompt = promptText.trim()
+    if (!currentUser?.uid || !trimmedPrompt || analyzing || inFlightKeyRef.current) return
+
     if (!hasPaidPlan) {
       setQuotaNotice({
         message: 'Tính năng AI kho dữ liệu chỉ mở cho tài khoản gói trả phí.',
@@ -121,12 +140,13 @@ export function useStorageWorkspace() {
       return
     }
 
+    const targetPath = file.fullPath
     if (appendUserMsg) {
-      setMessages((prev) => [...prev, { id: `${Date.now()}-u`, role: 'user', text: promptText }])
+      setMessages((prev) => [...prev, { id: `${Date.now()}-u`, role: 'user', text: trimmedPrompt }])
     }
 
     setAnalyzing(true)
-    const idempotencyKey = `${currentUser.uid}:${file.fullPath}:${file.sizeBytes || 0}:${mode}:${Date.now()}`
+    const idempotencyKey = `${currentUser.uid}:${targetPath}:${file.sizeBytes || 0}:${mode}:${Date.now()}`
     inFlightKeyRef.current = idempotencyKey
 
     try {
@@ -148,13 +168,12 @@ export function useStorageWorkspace() {
       const res = await analyzeStorageFileViaBackend({
         idempotencyKey,
         mode: effectiveMode,
-        prompt: promptText,
+        prompt: trimmedPrompt,
         forceRefresh,
         history,
         file,
       })
 
-      // Commit trừ credit đồng bộ toàn trang chỉ sau khi backend trả 200 OK
       await consumeAiCredits(currentUser.uid, quota.requiredCredits, quota.source)
       setSubscription(await getUserSubscription(currentUser.uid))
       setQuotaNotice(null)
@@ -168,13 +187,15 @@ export function useStorageWorkspace() {
         provider: res.provider,
         sourceUsed: quota.source === 'free_fallback' ? 'free_fallback' : 'paid_plan',
       }
-      setMessages((prev) => [...prev, aiMsg])
 
-      // Tự lưu 1 bản nháp vào bộ nhớ Firestore để user có thể sửa lại bất cứ lúc nào
+      if (selectedFilePathRef.current === targetPath) {
+        setMessages((prev) => [...prev, aiMsg])
+      }
+
       const note: StorageDraftNote = {
         id: aiMsg.id,
         userId: currentUser.uid,
-        filePath: file.fullPath,
+        filePath: targetPath,
         fileName: file.name,
         content: res.text,
         modeUsed: effectiveMode,
@@ -183,10 +204,15 @@ export function useStorageWorkspace() {
         updatedAt: Date.now(),
       }
       await saveStorageDraftNote(note)
-      setDraftNotes((prev) => [note, ...prev])
+      if (selectedFilePathRef.current === targetPath) {
+        setDraftNotes((prev) => [note, ...prev])
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lỗi phân tích'
-      setMessages((prev) => [...prev, { id: `${Date.now()}-err`, role: 'ai', text: `⚠️ ${msg}` }])
+      if (selectedFilePathRef.current === targetPath) {
+        setMessages((prev) => [...prev, { id: `${Date.now()}-err`, role: 'ai', text: `⚠️ ${msg}` }])
+      }
+      toast.error(msg)
     } finally {
       inFlightKeyRef.current = null
       setAnalyzing(false)
@@ -206,6 +232,8 @@ export function useStorageWorkspace() {
       await uploadUserStorageFile(currentUser.uid, file, setProgress)
       toast.success(`Đã tải lên "${file.name}"`)
       await refreshFiles(currentUser.uid, storageQuotaGb)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể tải tệp lên')
     } finally {
       setUploading(false)
       setProgress(0)
@@ -214,14 +242,19 @@ export function useStorageWorkspace() {
 
   const handleDeleteFile = async (file: StorageFileItem) => {
     if (!currentUser?.uid) return
-    await deleteUserStorageFile(file.fullPath)
-    if (selectedFile?.fullPath === file.fullPath) {
-      setSelectedFile(null)
-      setMessages([])
-      setDraftNotes([])
+    try {
+      await deleteUserStorageFile(file.fullPath)
+      if (selectedFilePathRef.current === file.fullPath) {
+        setSelectedFile(null)
+        selectedFilePathRef.current = null
+        setMessages([])
+        setDraftNotes([])
+      }
+      toast.success('Đã xóa tệp')
+      await refreshFiles(currentUser.uid, storageQuotaGb)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Không thể xóa tệp')
     }
-    toast.success('Đã xóa tệp')
-    await refreshFiles(currentUser.uid, storageQuotaGb)
   }
 
   const openEditorForMessage = (msg: StorageChatMessage) => {
