@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Header } from '@/components/layout/header'
 import { Main } from '@/components/layout/main'
 import { ProfileDropdown } from '@/components/profile-dropdown'
@@ -74,6 +74,13 @@ interface ChatMessage {
   text: string
   modeUsed?: AiModelModeId
   sourceUsed?: 'paid_plan' | 'free_fallback'
+  fromCache?: boolean
+}
+
+interface CachedAnalysisEntry {
+  text: string
+  modeUsed: AiModelModeId
+  savedAt: number
 }
 
 const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
@@ -82,52 +89,9 @@ const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
   deep: 'Chuyên sâu',
 }
 
-// Danh sách model đồng bộ theo OpenRouter đang chạy ở sinhHAI (bỏ gemini-2.5-flash & claude-3.5-haiku)
-const OPENROUTER_MODELS_BY_MODE: Record<AiModelModeId, string[]> = {
-  economy: [
-    (import.meta.env.VITE_OPENROUTER_MODEL_ECONOMY || '').trim(),
-    'openai/gpt-4.1-mini',
-    'openai/gpt-4o-mini',
-    'deepseek/deepseek-v4.1-flash',
-    'mistralai/mistral-5-flash',
-  ].filter(Boolean),
-  balanced: [
-    (import.meta.env.VITE_OPENROUTER_MODEL_BALANCED || '').trim(),
-    'google/gemini-3.8-flash',
-    'anthropic/claude-haiku-5.5',
-    'deepseek/deepseek-v4.1-flash-1214',
-    'openai/gpt-4.1',
-  ].filter(Boolean),
-  deep: [
-    (import.meta.env.VITE_OPENROUTER_MODEL_DEEP || '').trim(),
-    'anthropic/claude-opus-5.5',
-    'anthropic/claude-sonnet-5.5',
-    'google/gemini-4-hydrogen',
-    'openai/gpt-5',
-  ].filter(Boolean),
-}
-
-const FREE_FALLBACK_MODELS = [
-  (import.meta.env.VITE_OPENROUTER_MODEL_FREE || '').trim(),
-  'openrouter/free',
-].filter(Boolean)
-
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.jfif', '.gif'])
 const MEDIA_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.mp4', '.mov', '.webm'])
-const TEXT_EXTS = new Set([
-  '.txt',
-  '.md',
-  '.csv',
-  '.json',
-  '.xml',
-  '.log',
-  '.tsv',
-  '.html',
-  '.js',
-  '.ts',
-  '.tsx',
-  '.py',
-])
+const CACHE_STORAGE_PREFIX = 'sinhhai_storage_ai_cache_v1:'
 
 function getFileExt(name: string): string {
   const idx = name.lastIndexOf('.')
@@ -156,132 +120,36 @@ function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
   return isActiveStatus && isPaidPlan
 }
 
-// Tải buffer an toàn: thử Range trước cho file lớn, nếu CORS từ chối Range thì fallback GET thường
-async function fetchBufferWithFallback(
-  url: string,
-  startByte: number,
-  endByte: number
-): Promise<{ buffer: ArrayBuffer | null; totalSize: number; error?: string }> {
+function buildCacheKey(
+  uid: string,
+  fullPath: string,
+  mode: AiModelModeId,
+  chunkIndex: number,
+  promptText: string
+): string {
+  const normalizedPrompt = promptText.trim().toLowerCase().slice(0, 200)
+  return `${CACHE_STORAGE_PREFIX}${uid}:${fullPath}:${mode}:${chunkIndex}:${normalizedPrompt}`
+}
+
+function readLocalCache(key: string): CachedAnalysisEntry | null {
+  if (typeof window === 'undefined') return null
   try {
-    const resRange = await fetch(url, {
-      headers: { Range: `bytes=${startByte}-${endByte}` },
-      cache: 'no-store',
-    })
-    if (resRange.ok || resRange.status === 206) {
-      const buffer = await resRange.arrayBuffer()
-      const totalHeader = resRange.headers.get('content-range')
-      const totalSize = totalHeader?.includes('/')
-        ? Number(totalHeader.split('/').pop()) || buffer.byteLength
-        : buffer.byteLength
-      return { buffer, totalSize }
-    }
+    const raw = window.sessionStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CachedAnalysisEntry
+    if (!parsed?.text) return null
+    return parsed
   } catch {
-    // Fallback sang GET không header Range khi bucket chưa bật CORS cho Range
+    return null
   }
+}
 
+function writeLocalCache(key: string, entry: CachedAnalysisEntry): void {
+  if (typeof window === 'undefined') return
   try {
-    const resGet = await fetch(url, { cache: 'no-store' })
-    if (!resGet.ok) {
-      return { buffer: null, totalSize: 0, error: `HTTP ${resGet.status}` }
-    }
-    const fullBuffer = await resGet.arrayBuffer()
-    const sliced = fullBuffer.slice(startByte, Math.min(endByte + 1, fullBuffer.byteLength))
-    return { buffer: sliced, totalSize: fullBuffer.byteLength }
-  } catch (err: any) {
-    return {
-      buffer: null,
-      totalSize: 0,
-      error: err?.message || 'CORS/Network error',
-    }
-  }
-}
-
-// Trích xuất text từ XML bên trong .docx/.xlsx/.pptx nếu có
-function extractReadableOfficeText(buffer: ArrayBuffer): string {
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const raw = decoder.decode(buffer)
-  // Tìm các đoạn <w:t> hoặc <t> trong OOXML trước
-  const xmlMatches = Array.from(raw.matchAll(/<(?:w:t|t)[^>]*>([^<]+)<\/(?:w:t|t)>/g))
-  if (xmlMatches.length > 0) {
-    return xmlMatches
-      .map((m) => m[1])
-      .join(' ')
-      .replace(/\s{2,}/g, ' ')
-      .trim()
-  }
-  return raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-}
-
-async function extractFileContentForAI(
-  file: FileItem,
-  maxChars: number,
-  chunkIndex = 0
-): Promise<{ content: string; note: string; fetchFailed: boolean }> {
-  const ext = file.ext || getFileExt(file.name)
-
-  if (IMAGE_EXTS.has(ext)) {
-    return {
-      content: '',
-      note: `Tệp hình ảnh (${ext || 'image'}). Phân tích trực tiếp qua vision.`,
-      fetchFailed: false,
-    }
-  }
-
-  if (MEDIA_EXTS.has(ext)) {
-    return {
-      content: '',
-      note: `Tệp đa phương tiện (${ext}, ${file.size}).`,
-      fetchFailed: false,
-    }
-  }
-
-  const chunkSizeBytes = 2 * 1024 * 1024
-  const startByte = chunkIndex * chunkSizeBytes
-  const endByte = startByte + chunkSizeBytes - 1
-
-  const { buffer, totalSize, error } = await fetchBufferWithFallback(
-    file.url,
-    startByte,
-    endByte
-  )
-
-  if (!buffer) {
-    return {
-      content: '',
-      note: `Không thể tải trực tiếp nội dung tệp từ Storage (${error || 'CORS blocked'}).`,
-      fetchFailed: true,
-    }
-  }
-
-  if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
-    const readable = extractReadableOfficeText(buffer)
-    const note = `Tệp ${ext} (${formatBytes(totalSize)}), phân đoạn #${chunkIndex + 1}.`
-    return {
-      content: readable.slice(0, maxChars),
-      note,
-      fetchFailed: false,
-    }
-  }
-
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const text = decoder.decode(buffer)
-  const cleaned = TEXT_EXTS.has(ext)
-    ? text
-    : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
-
-  const note =
-    totalSize > chunkSizeBytes
-      ? `Tệp lớn (${formatBytes(totalSize)}) — phân đoạn #${chunkIndex + 1} (${formatBytes(startByte)}–${formatBytes(Math.min(endByte, totalSize))}).`
-      : `Tệp ${formatBytes(totalSize)}.`
-
-  return {
-    content: cleaned.trim().slice(0, maxChars),
-    note,
-    fetchFailed: false,
+    window.sessionStorage.setItem(key, JSON.stringify(entry))
+  } catch {
+    // Bỏ qua nếu bộ nhớ phiên đầy
   }
 }
 
@@ -309,6 +177,7 @@ function StoragePage() {
   const [userPrompt, setUserPrompt] = useState<string>('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
+  const memoryCacheRef = useRef>(new Map())
 
   const hasPaidPlan = isPaidSubscriptionActive(subscription)
 
@@ -316,10 +185,6 @@ function StoragePage() {
     ? Number(subscription.storageQuotaGb)
     : 1
   const maxUploadBytes = Math.max(1, storageQuotaGb) * 1024 * 1024 * 1024
-
-  const getOpenRouterApiKey = () => {
-    return (import.meta.env.VITE_OPENROUTER_API_KEY || '').trim()
-  }
 
   const fetchUserFiles = useCallback(
     async (uid: string, quotaGbLabel = storageQuotaGb) => {
@@ -437,103 +302,59 @@ function StoragePage() {
     }
   }
 
-  const callOpenRouterWithStorageFile = async (
+  const callStorageAnalyzeApi = async (
+    uid: string,
     file: FileItem,
     promptText: string,
     mode: AiModelModeId,
     isFreeFallback: boolean,
     currentChunk: number
   ): Promise<string> => {
-    const apiKey = getOpenRouterApiKey()
-    if (!apiKey) {
-      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages.'
-    }
-    if (!apiKey.startsWith('sk-or-')) {
-      return '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter (cần bắt đầu bằng "sk-or-").'
-    }
+    const token = await auth.currentUser?.getIdToken().catch(() => '')
 
-    const maxChars =
-      mode === 'deep' ? 32000 : mode === 'balanced' ? 18000 : 8000
-
-    const extracted = await extractFileContentForAI(file, maxChars, currentChunk)
-
-    const userContent: any[] = []
-    if (file.isImage && !isFreeFallback) {
-      userContent.push({
-        type: 'image_url',
-        image_url: { url: file.url },
-      })
-    }
-
-    const instruction = file.isImage
-      ? `Hãy phân tích kỹ hình ảnh "${file.name}" và thực hiện yêu cầu: ${promptText}`
-      : extracted.content
-        ? `Tệp: "${file.name}" (${extracted.note}).\nNội dung trích xuất:\n"""\n${extracted.content}\n"""\n\nYêu cầu: ${promptText}`
-        : `Tệp: "${file.name}" (${extracted.note}). Hãy phân tích theo yêu cầu: ${promptText}`
-
-    userContent.push({
-      type: 'text',
-      text: instruction,
+    const response = await fetch('/api/storage-analyze', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        uid,
+        fullPath: file.fullPath,
+        fileUrl: file.url,
+        fileName: file.name,
+        ext: file.ext,
+        mode,
+        isFreeFallback,
+        chunkIndex: currentChunk,
+        prompt: promptText,
+      }),
     })
 
-    const modelsToTry = isFreeFallback
-      ? FREE_FALLBACK_MODELS
-      : OPENROUTER_MODELS_BY_MODE[mode]
-
-    let lastErrorMessage = 'Lỗi kết nối OpenRouter API'
-
-    for (const modelName of modelsToTry) {
-      try {
-        const response = await fetch(
-          'https://openrouter.ai/api/v1/chat/completions',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-              'HTTP-Referer':
-                typeof window !== 'undefined'
-                  ? window.location.origin
-                  : 'https://sinhhai.com',
-              'X-Title': 'sinhHAI Storage AI',
-            },
-            body: JSON.stringify({
-              model: modelName,
-              max_tokens: mode === 'deep' ? 4096 : 2048,
-              messages: [
-                {
-                  role: 'system',
-                  content:
-                    'Bạn là trợ lý phân tích tài liệu chuyên sâu của sinhHAI. Trả lời trực tiếp, rõ ràng bằng tiếng Việt. Không tự bịa thông báo lỗi CORS/Failed to fetch nếu không có yêu cầu.',
-                },
-                {
-                  role: 'user',
-                  content: userContent,
-                },
-              ],
-            }),
-          }
-        )
-
-        const data = await response.json()
-        if (response.ok) {
-          const content = data?.choices?.[0]?.message?.content?.trim()
-          if (content) {
-            if (extracted.fetchFailed && !file.isImage) {
-              return `⚠️ Trình duyệt bị chặn CORS khi đọc trực tiếp tệp từ Firebase Storage (cần cấu hình CORS cho bucket \`purple-english-ai.firebasestorage.app\`).\n\n${content}`
-            }
-            return content
-          }
-        }
-
-        lastErrorMessage =
-          data?.error?.message || `Model ${modelName} không phản hồi`
-      } catch (err: any) {
-        lastErrorMessage = err?.message || 'Lỗi mạng khi gọi OpenRouter'
-      }
+    const rawText = await response.text()
+    let data: any = null
+    try {
+      data = JSON.parse(rawText)
+    } catch {
+      data = null
     }
 
-    throw new Error(lastErrorMessage)
+    if (!response.ok) {
+      if (response.status === 404) {
+        throw new Error(
+          'Chưa tìm thấy endpoint /api/storage-analyze trên Cloudflare. Hãy triển khai file functions/api/storage-analyze.ts để đọc trực tiếp tài liệu lớn.'
+        )
+      }
+      throw new Error(
+        data?.error || data?.message || `Lỗi phân tích tài liệu (HTTP ${response.status}).`
+      )
+    }
+
+    const answer = String(data?.answer || data?.content || '').trim()
+    if (!answer) {
+      throw new Error('Hệ thống không nhận được nội dung phân tích hợp lệ từ tài liệu.')
+    }
+    return answer
   }
 
   const executeDocumentAnalysis = async (
@@ -599,7 +420,37 @@ function StoragePage() {
       const effectiveMode: AiModelModeId =
         quotaCheck.source === 'free_fallback' ? 'economy' : selectedMode
 
-      const answer = await callOpenRouterWithStorageFile(
+      const cacheKey = buildCacheKey(
+        currentUser.uid,
+        file.fullPath,
+        effectiveMode,
+        overrideChunk,
+        promptText
+      )
+
+      // Kiểm tra bộ nhớ tạm (RAM -> sessionStorage) để truy xuất nhanh, không tốn credit
+      const cached =
+        memoryCacheRef.current.get(cacheKey) || readLocalCache(cacheKey)
+      if (cached) {
+        memoryCacheRef.current.set(cacheKey, cached)
+        setQuotaNotice(null)
+        setChatHistory((prev) => [
+          ...prev,
+          {
+            id: `${Date.now()}-ai-cache`,
+            role: 'ai',
+            text: cached.text,
+            modeUsed: cached.modeUsed,
+            sourceUsed:
+              quotaCheck.source === 'free_fallback' ? 'free_fallback' : 'paid_plan',
+            fromCache: true,
+          },
+        ])
+        return
+      }
+
+      const answer = await callStorageAnalyzeApi(
+        currentUser.uid,
         file,
         promptText,
         effectiveMode,
@@ -617,6 +468,14 @@ function StoragePage() {
       setSubscription(updatedSub)
       setQuotaNotice(null)
 
+      const entry: CachedAnalysisEntry = {
+        text: answer,
+        modeUsed: effectiveMode,
+        savedAt: Date.now(),
+      }
+      memoryCacheRef.current.set(cacheKey, entry)
+      writeLocalCache(cacheKey, entry)
+
       setChatHistory((prev) => [
         ...prev,
         {
@@ -626,16 +485,17 @@ function StoragePage() {
           modeUsed: effectiveMode,
           sourceUsed:
             quotaCheck.source === 'free_fallback' ? 'free_fallback' : 'paid_plan',
+          fromCache: false,
         },
       ])
     } catch (error: any) {
-      console.error('Lỗi khi phân tích tài liệu qua OpenRouter:', error)
+      console.error('Lỗi khi phân tích tài liệu:', error)
       setChatHistory((prev) => [
         ...prev,
         {
           id: `${Date.now()}-err`,
           role: 'ai',
-          text: `⚠️ Lỗi phân tích tài liệu: ${error?.message || 'Vui lòng thử lại.'}`,
+          text: `⚠️ Không thể phân tích tài liệu: ${error?.message || 'Vui lòng thử lại.'}`,
         },
       ])
     } finally {
@@ -649,7 +509,7 @@ function StoragePage() {
     setChatHistory([])
     await executeDocumentAnalysis(
       file,
-      'Phân tích chi tiết tài liệu này theo yêu cầu, tóm tắt cấu trúc, điểm cốt lõi, số liệu quan trọng và đề xuất hành động.',
+      'Phân tích chi tiết tài liệu này, tóm tắt cấu trúc, điểm cốt lõi, số liệu quan trọng và đề xuất hành động.',
       false,
       0
     )
@@ -741,7 +601,7 @@ function StoragePage() {
               Thư viện & Kho tài liệu AI
             </h1>
             <p className='text-xs text-muted-foreground sm:text-sm'>
-              Kho lưu trữ {storageQuotaGb} GB (hỗ trợ tệp nặng theo gói) & phân tích đa định dạng qua OpenRouter.
+              Kho lưu trữ {storageQuotaGb} GB · Phân tích trực tiếp đa định dạng & có bộ nhớ tạm không tốn credit.
             </p>
           </div>
 
@@ -765,7 +625,7 @@ function StoragePage() {
                 className='hidden'
                 onChange={handleFileUpload}
                 disabled={uploading}
-                accept='.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.epub,.png,.jpg,.jpeg,.webp,.mp3,.mp4'
+                accept='.pdf,.doc,.docx,.rtf,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.epub,.png,.jpg,.jpeg,.webp,.mp3,.mp4'
               />
             </label>
           </div>
@@ -1015,7 +875,7 @@ function StoragePage() {
                     onClick={() => {
                       const next = chunkIndex + 1
                       setChunkIndex(next)
-                      executeDocumentAnalysis(selectedFile, 'Đọc tiếp phân đoạn nặng kế tiếp và tổng hợp.', true, next)
+                      executeDocumentAnalysis(selectedFile, 'Đọc tiếp phân đoạn kế tiếp và tổng hợp.', true, next)
                     }}
                   >
                     Kế tiếp
@@ -1082,6 +942,11 @@ function StoragePage() {
                         : 'border bg-background text-foreground'
                     }`}
                   >
+                    {msg.role === 'ai' && msg.fromCache && (
+                      <div className='mb-1.5 inline-flex items-center rounded bg-purple-600/10 px-2 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300'>
+                        Bộ nhớ tạm · Không trừ credit
+                      </div>
+                    )}
                     <div className='whitespace-pre-wrap'>{msg.text}</div>
                     {msg.role === 'ai' && (
                       <div className='mt-2 flex flex-wrap items-center gap-1.5 border-t pt-2'>
