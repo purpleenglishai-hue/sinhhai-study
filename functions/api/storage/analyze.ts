@@ -29,9 +29,9 @@ interface AnalyzePayload {
 }
 
 const GEMINI_MODELS_BY_MODE: Record<Mode, string[]> = {
-  economy: ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'],
-  balanced: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
-  deep: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+  economy: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+  balanced: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+  deep: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
 }
 
 const INLINE_MAX_BYTES = 4 * 1024 * 1024
