@@ -26,6 +26,8 @@ import {
   ArrowRight,
   HardDrive,
   Lock,
+  Database,
+  RotateCcw,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -36,6 +38,7 @@ import {
   uploadBytesResumable,
   uploadBytes,
   getDownloadURL,
+  getMetadata,
   listAll,
   deleteObject,
   type StorageReference,
@@ -73,24 +76,22 @@ interface ChatMessage {
   role: 'ai' | 'user'
   text: string
   modeUsed?: AiModelModeId
-  sourceUsed?: 'paid_plan' | 'free_fallback' | 'cache'
+  sourceUsed?: 'paid_plan' | 'free_fallback'
+  fromCache?: boolean
 }
 
-interface ExtractedDocResult {
-  content: string
-  note: string
-  fetchFailed: boolean
-  isBinaryUnparsedPdf: boolean
+interface TempDocCacheEntry {
+  key: string
+  filePath: string
+  fileName: string
+  ext: string
+  chunkIndex: number
+  extractedText: string
+  extractionNote: string
+  usableText: boolean
+  cachedAt: number
+  answers: Record<string, string> // key: `${mode}:${promptHash}`
 }
-
-interface CachedAnalysisEntry {
-  answer: string
-  modeUsed: AiModelModeId
-  savedAt: number
-}
-
-const CACHE_TTL_MS = 1000 * 60 * 60 * 24 // 24 giờ
-const LOCAL_CACHE_PREFIX = 'sinhhai_storage_ai_cache_v1:'
 
 const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
   economy: 'Nhanh',
@@ -98,6 +99,7 @@ const MODE_SHORT_LABELS: Record<AiModelModeId, string> = {
   deep: 'Chuyên sâu',
 }
 
+// Danh sách model đồng bộ theo OpenRouter đang chạy ở sinhHAI
 const OPENROUTER_MODELS_BY_MODE: Record<AiModelModeId, string[]> = {
   economy: [
     (import.meta.env.VITE_OPENROUTER_MODEL_ECONOMY || '').trim(),
@@ -144,6 +146,9 @@ const TEXT_EXTS = new Set([
   '.py',
 ])
 
+const TEMP_CACHE_PREFIX = 'sinhhai_storage_temp_v1:'
+const TEMP_CACHE_TTL_MS = 24 * 60 * 60 * 1000 // 24 giờ
+
 function getFileExt(name: string): string {
   const idx = name.lastIndexOf('.')
   return idx >= 0 ? name.slice(idx).toLowerCase() : ''
@@ -171,7 +176,7 @@ function isPaidSubscriptionActive(sub: UserSubscription | null): boolean {
   return isActiveStatus && isPaidPlan
 }
 
-function hashPrompt(input: string): string {
+function hashText(input: string): string {
   let h = 2166136261
   for (let i = 0; i < input.length; i += 1) {
     h ^= input.charCodeAt(i)
@@ -180,25 +185,19 @@ function hashPrompt(input: string): string {
   return (h >>> 0).toString(36)
 }
 
-function buildCacheKey(
-  uid: string,
-  fullPath: string,
-  mode: AiModelModeId,
-  chunkIndex: number,
-  promptText: string
-): string {
-  return `${uid}|${fullPath}|${mode}|c${chunkIndex}|${hashPrompt(promptText.trim().toLowerCase())}`
+function buildTempCacheKey(file: FileItem, chunkIndex: number): string {
+  const sizePart = String(file.sizeBytes || 0)
+  return `${TEMP_CACHE_PREFIX}${hashText(`${file.fullPath}|${sizePart}|${chunkIndex}`)}`
 }
 
-function readLocalCache(key: string): CachedAnalysisEntry | null {
+function readTempCache(key: string): TempDocCacheEntry | null {
   if (typeof window === 'undefined') return null
   try {
-    const raw = window.localStorage.getItem(`${LOCAL_CACHE_PREFIX}${key}`)
+    const raw = window.localStorage.getItem(key)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as CachedAnalysisEntry
-    if (!parsed?.answer || !parsed?.savedAt) return null
-    if (Date.now() - parsed.savedAt > CACHE_TTL_MS) {
-      window.localStorage.removeItem(`${LOCAL_CACHE_PREFIX}${key}`)
+    const parsed = JSON.parse(raw) as TempDocCacheEntry
+    if (!parsed || Date.now() - Number(parsed.cachedAt || 0) > TEMP_CACHE_TTL_MS) {
+      window.localStorage.removeItem(key)
       return null
     }
     return parsed
@@ -207,159 +206,45 @@ function readLocalCache(key: string): CachedAnalysisEntry | null {
   }
 }
 
-function writeLocalCache(key: string, entry: CachedAnalysisEntry): void {
+function writeTempCache(entry: TempDocCacheEntry): void {
   if (typeof window === 'undefined') return
   try {
-    const serialized = JSON.stringify(entry)
-    // Tránh lưu bản ghi quá lớn vào localStorage
-    if (serialized.length > 180_000) return
-    window.localStorage.setItem(`${LOCAL_CACHE_PREFIX}${key}`, serialized)
+    // Giới hạn kích thước lưu localStorage để không tràn quota trình duyệt
+    const safeEntry: TempDocCacheEntry = {
+      ...entry,
+      extractedText: entry.extractedText.slice(0, 60000),
+    }
+    window.localStorage.setItem(entry.key, JSON.stringify(safeEntry))
   } catch {
-    // Bỏ qua nếu đầy bộ nhớ trình duyệt
+    // Bỏ qua nếu đầy bộ nhớ tạm localStorage
   }
 }
 
-// Giải nén DEFLATE bằng Web Streams API (không cần thư viện ngoài)
-async function inflateRawDeflate(bytes: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === 'undefined') return null
+function clearTempCacheForFile(file: FileItem): void {
+  if (typeof window === 'undefined') return
   try {
-    const stream = new Blob([bytes.buffer as ArrayBuffer])
-      .stream()
-      .pipeThrough(new DecompressionStream('deflate-raw'))
-    const out = await new Response(stream).arrayBuffer()
-    return new Uint8Array(out)
-  } catch {
-    return null
-  }
-}
-
-// Đọc nhanh các entry XML bên trong file ZIP (.docx/.xlsx/.pptx)
-async function extractDocxXmlFromZip(buffer: ArrayBuffer): Promise<string> {
-  const view = new DataView(buffer)
-  const bytes = new Uint8Array(buffer)
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const collected: string[] = []
-
-  let offset = 0
-  while (offset + 30 <= bytes.length) {
-    const sig = view.getUint32(offset, true)
-    if (sig !== 0x04034b50) break // Local file header signature
-
-    const compressionMethod = view.getUint16(offset + 8, true)
-    const compressedSize = view.getUint32(offset + 18, true)
-    const nameLen = view.getUint16(offset + 26, true)
-    const extraLen = view.getUint16(offset + 28, true)
-
-    const nameStart = offset + 30
-    const nameEnd = nameStart + nameLen
-    if (nameEnd > bytes.length) break
-
-    const entryName = decoder.decode(bytes.subarray(nameStart, nameEnd))
-    const dataStart = nameEnd + extraLen
-    const dataEnd = dataStart + compressedSize
-    if (dataEnd > bytes.length) break
-
-    const isTargetXml =
-      entryName === 'word/document.xml' ||
-      /^word\/(header|footer)\d*\.xml$/.test(entryName)
-
-    if (isTargetXml) {
-      const slice = bytes.subarray(dataStart, dataEnd)
-      let xmlBytes: Uint8Array | null = null
-
-      if (compressionMethod === 0) {
-        xmlBytes = slice
-      } else if (compressionMethod === 8) {
-        xmlBytes = await inflateRawDeflate(slice)
-      }
-
-      if (xmlBytes) {
-        const xmlText = decoder.decode(xmlBytes)
-        const paragraphs = xmlText.split(/<\/w:p>/g)
-        for (const p of paragraphs) {
-          const runs = Array.from(p.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)).map(
-            (m) => m[1]
-          )
-          const line = runs.join('').trim()
-          if (line) collected.push(line)
+    const keysToRemove: string[] = []
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i)
+      if (k && k.startsWith(TEMP_CACHE_PREFIX)) {
+        const item = readTempCache(k)
+        if (!item || item.filePath === file.fullPath) {
+          keysToRemove.push(k)
         }
       }
     }
-
-    offset = dataEnd
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k))
+  } catch {
+    // Bỏ qua
   }
-
-  return collected.join('\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
-// Lọc văn bản từ file RTF (bỏ bảng font/màu/header)
-function extractRtfText(raw: string): string {
-  const withoutTables = raw
-    .replace(/\{\\fonttbl[\s\S]*?\}\s*/g, '')
-    .replace(/\{\\colortbl[\s\S]*?\}\s*/g, '')
-    .replace(/\{\\stylesheet[\s\S]*?\}\s*/g, '')
-
-  const decodedHex = withoutTables.replace(/\\'([0-9a-fA-F]{2})/g, (_, hex) => {
-    const code = parseInt(hex, 16)
-    return String.fromCharCode(code)
-  })
-
-  const decodedUnicode = decodedHex.replace(/\\u(-?\d+)\??/g, (_, num) => {
-    const code = Number(num)
-    return code >= 0 ? String.fromCharCode(code) : ''
-  })
-
-  return decodedUnicode
-    .replace(/\\par[d]?/g, '\n')
-    .replace(/\\[a-zA-Z]+-?\d* ?/g, ' ')
-    .replace(/[{}]/g, ' ')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
-// Trích xuất text thô từ PDF stream không nén (nếu có)
-function extractPlainPdfText(buffer: ArrayBuffer): string {
-  const decoder = new TextDecoder('latin1')
-  const raw = decoder.decode(buffer)
-  const parts: string[] = []
-
-  const matches = Array.from(raw.matchAll(/\(([^()\\]{2,200})\)/g))
-  for (const m of matches) {
-    const chunk = m[1]
-      .replace(/\\n/g, '\n')
-      .replace(/\\r/g, ' ')
-      .replace(/\\\(/g, '(')
-      .replace(/\\\)/g, ')')
-      .trim()
-    if (/[A-Za-zÀ-ỹ0-9]{2,}/.test(chunk)) {
-      parts.push(chunk)
-    }
-  }
-  return parts.join(' ').replace(/\s{2,}/g, ' ').trim()
-}
-
+// Tải buffer an toàn: thử Range trước cho file lớn, fallback GET nếu CORS từ chối Range
 async function fetchBufferWithFallback(
   url: string,
   startByte: number,
   endByte: number
-): Promise<{
-  buffer: ArrayBuffer | null
-  fullBuffer: ArrayBuffer | null
-  totalSize: number
-  error?: string
-}> {
-  // Với file ZIP/DOCX cần đọc từ đầu để giải nén đúng header
-  const resGet = await fetch(url, { cache: 'no-store' }).catch(() => null)
-  if (resGet && resGet.ok) {
-    const fullBuffer = await resGet.arrayBuffer()
-    const sliced = fullBuffer.slice(
-      startByte,
-      Math.min(endByte + 1, fullBuffer.byteLength)
-    )
-    return { buffer: sliced, fullBuffer, totalSize: fullBuffer.byteLength }
-  }
-
+): Promise<{ buffer: ArrayBuffer | null; totalSize: number; error?: string }> {
   try {
     const resRange = await fetch(url, {
       headers: { Range: `bytes=${startByte}-${endByte}` },
@@ -371,28 +256,112 @@ async function fetchBufferWithFallback(
       const totalSize = totalHeader?.includes('/')
         ? Number(totalHeader.split('/').pop()) || buffer.byteLength
         : buffer.byteLength
-      return { buffer, fullBuffer: null, totalSize }
+      return { buffer, totalSize }
     }
-    return { buffer: null, fullBuffer: null, totalSize: 0, error: `HTTP ${resRange.status}` }
+  } catch {
+    // Fallback GET
+  }
+
+  try {
+    const resGet = await fetch(url, { cache: 'no-store' })
+    if (!resGet.ok) {
+      return { buffer: null, totalSize: 0, error: `HTTP ${resGet.status}` }
+    }
+    const fullBuffer = await resGet.arrayBuffer()
+    const sliced = fullBuffer.slice(
+      startByte,
+      Math.min(endByte + 1, fullBuffer.byteLength)
+    )
+    return { buffer: sliced, totalSize: fullBuffer.byteLength }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'CORS/Network error'
-    return { buffer: null, fullBuffer: null, totalSize: 0, error: msg }
+    return { buffer: null, totalSize: 0, error: msg }
   }
+}
+
+function decodeRtfToPlainText(rawRtf: string): string {
+  // Bỏ phần bảng font/color/stylesheet đầu file RTF nếu có
+  const bodyStart = rawRtf.search(/\\pard|\\sectd|\\plain/i)
+  const source = bodyStart > 0 ? rawRtf.slice(bodyStart) : rawRtf
+
+  const withHex = source.replace(/\\'([0-9a-fA-F]{2})/g, (_, hex: string) => {
+    const code = parseInt(hex, 16)
+    return Number.isFinite(code) ? String.fromCharCode(code) : ' '
+  })
+
+  return withHex
+    .replace(/\\u(-?\d+)\??/g, (_, codeStr: string) => {
+      const code = Number(codeStr)
+      if (!Number.isFinite(code)) return ' '
+      const normalized = code < 0 ? code + 65536 : code
+      return String.fromCharCode(normalized)
+    })
+    .replace(/\\par\b/gi, '\n')
+    .replace(/\\line\b/gi, '\n')
+    .replace(/\\[a-zA-Z]+-?\d* ?/g, ' ')
+    .replace(/[{}]/g, ' ')
+    .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function extractReadableOfficeText(buffer: ArrayBuffer): string {
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  const raw = decoder.decode(buffer)
+
+  const xmlMatches = Array.from(
+    raw.matchAll(/<(?:w:t|t)[^>]*>([^<]+)<\/(?:w:t|t)>/g)
+  )
+  if (xmlMatches.length > 0) {
+    return xmlMatches
+      .map((m) => m[1])
+      .join(' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  }
+
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function isMostlyBinaryNoise(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.length < 40) return true
+  const hasPdfStream =
+    trimmed.includes('endstream') ||
+    trimmed.includes('obj <<') ||
+    trimmed.includes('%PDF-')
+  const hasRtfHeaderOnly =
+    trimmed.includes('fonttbl') && !/[a-zA-ZÀ-ỹ]{4,}\s+[a-zA-ZÀ-ỹ]{4,}/.test(trimmed)
+
+  const words = trimmed.split(/\s+/).filter((w) => /[a-zA-ZÀ-ỹ]{2,}/.test(w))
+  const readableRatio = words.length / Math.max(1, trimmed.split(/\s+/).length)
+
+  return (hasPdfStream && readableRatio < 0.35) || hasRtfHeaderOnly || readableRatio < 0.18
 }
 
 async function extractFileContentForAI(
   file: FileItem,
   maxChars: number,
   chunkIndex = 0
-): Promise<ExtractedDocResult> {
+): Promise<{
+  content: string
+  note: string
+  fetchFailed: boolean
+  usableText: boolean
+}> {
   const ext = file.ext || getFileExt(file.name)
 
   if (IMAGE_EXTS.has(ext)) {
     return {
       content: '',
-      note: `Tệp hình ảnh (${ext || 'image'}). Phân tích trực tiếp qua vision.`,
+      note: `Tệp hình ảnh (${ext || 'image'}) — phân tích trực tiếp qua vision.`,
       fetchFailed: false,
-      isBinaryUnparsedPdf: false,
+      usableText: true,
     }
   }
 
@@ -401,7 +370,7 @@ async function extractFileContentForAI(
       content: '',
       note: `Tệp đa phương tiện (${ext}, ${file.size}).`,
       fetchFailed: false,
-      isBinaryUnparsedPdf: false,
+      usableText: false,
     }
   }
 
@@ -409,97 +378,66 @@ async function extractFileContentForAI(
   const startByte = chunkIndex * chunkSizeBytes
   const endByte = startByte + chunkSizeBytes - 1
 
-  const { buffer, fullBuffer, totalSize, error } = await fetchBufferWithFallback(
+  const { buffer, totalSize, error } = await fetchBufferWithFallback(
     file.url,
     startByte,
     endByte
   )
 
-  if (!buffer && !fullBuffer) {
+  if (!buffer) {
     return {
       content: '',
-      note: `Không thể tải trực tiếp nội dung tệp từ Storage (${error || 'CORS blocked'}).`,
+      note: `Không tải được tệp từ Storage (${error || 'CORS blocked'}).`,
       fetchFailed: true,
-      isBinaryUnparsedPdf: false,
-    }
-  }
-
-  if (ext === '.docx') {
-    const sourceBuffer = fullBuffer || buffer!
-    const docxText = await extractDocxXmlFromZip(sourceBuffer)
-    if (docxText.length > 0) {
-      const start = chunkIndex * maxChars
-      const sliced = docxText.slice(start, start + maxChars)
-      return {
-        content: sliced,
-        note: `DOCX đã giải nén (${formatBytes(totalSize)}), tổng ${docxText.length.toLocaleString('vi-VN')} ký tự.`,
-        fetchFailed: false,
-        isBinaryUnparsedPdf: false,
-      }
+      usableText: false,
     }
   }
 
   if (ext === '.rtf') {
-    const sourceBuffer = fullBuffer || buffer!
-    const rawRtf = new TextDecoder('utf-8', { fatal: false }).decode(sourceBuffer)
-    const rtfText = extractRtfText(rawRtf)
-    if (rtfText.length > 0) {
-      const start = chunkIndex * maxChars
-      const sliced = rtfText.slice(start, start + maxChars)
-      return {
-        content: sliced,
-        note: `RTF đã lọc mã định dạng (${formatBytes(totalSize)}).`,
-        fetchFailed: false,
-        isBinaryUnparsedPdf: false,
-      }
-    }
-  }
-
-  if (ext === '.pdf') {
-    const sourceBuffer = fullBuffer || buffer!
-    const pdfText = extractPlainPdfText(sourceBuffer)
-    if (pdfText.length >= 120) {
-      const start = chunkIndex * maxChars
-      return {
-        content: pdfText.slice(start, start + maxChars),
-        note: `PDF trích xuất văn bản (${formatBytes(totalSize)}).`,
-        fetchFailed: false,
-        isBinaryUnparsedPdf: false,
-      }
-    }
+    const decoder = new TextDecoder('utf-8', { fatal: false })
+    const rawRtf = decoder.decode(buffer)
+    const plain = decodeRtfToPlainText(rawRtf)
+    const usable = !isMostlyBinaryNoise(plain)
     return {
-      content: '',
-      note: `PDF nén/scan (${formatBytes(totalSize)}) — chưa có lớp giải mã PDF phía trình duyệt.`,
+      content: plain.slice(0, maxChars),
+      note: `RTF (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`,
       fetchFailed: false,
-      isBinaryUnparsedPdf: true,
+      usableText: usable,
     }
   }
 
-  const targetBuf = buffer || fullBuffer!
+  if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.pdf') {
+    const readable = extractReadableOfficeText(buffer)
+    const usable = !isMostlyBinaryNoise(readable)
+    return {
+      content: readable.slice(0, maxChars),
+      note: `${ext.toUpperCase()} (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`,
+      fetchFailed: false,
+      usableText: usable,
+    }
+  }
+
   const decoder = new TextDecoder('utf-8', { fatal: false })
-  const text = decoder.decode(targetBuf)
+  const text = decoder.decode(buffer)
   const cleaned = TEXT_EXTS.has(ext)
     ? text
     : text.replace(/[^\x20-\x7E\u00C0-\u024F\u1E00-\u1EFF\n\r\t]/g, ' ')
 
-  const note =
-    totalSize > chunkSizeBytes
-      ? `Tệp lớn (${formatBytes(totalSize)}) — phân đoạn #${chunkIndex + 1}.`
-      : `Tệp ${formatBytes(totalSize)}.`
-
+  const usable = cleaned.trim().length >= 10
   return {
     content: cleaned.trim().slice(0, maxChars),
-    note,
+    note:
+      totalSize > chunkSizeBytes
+        ? `Tệp lớn (${formatBytes(totalSize)}) · phân đoạn #${chunkIndex + 1}`
+        : `Tệp ${formatBytes(totalSize)}`,
     fetchFailed: false,
-    isBinaryUnparsedPdf: false,
+    usableText: usable,
   }
 }
 
 function StoragePage() {
   const navigate = useNavigate()
-  const [currentUser, setCurrentUser] = useState<typeof auth.currentUser>(
-    auth.currentUser
-  )
+  const [currentUser, setCurrentUser] = useState(auth.currentUser)
   const [subscription, setSubscription] = useState<UserSubscription | null>(null)
   const [loadingSub, setLoadingSub] = useState<boolean>(true)
   const [uploading, setUploading] = useState<boolean>(false)
@@ -509,7 +447,7 @@ function StoragePage() {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
   const [selectedMode, setSelectedMode] = useState<AiModelModeId>('balanced')
   const [chunkIndex, setChunkIndex] = useState<number>(0)
-  const [extractInfo, setExtractInfo] = useState<string>('')
+  const [cacheStatusLabel, setCacheStatusLabel] = useState<string>('')
   const [quotaNotice, setQuotaNotice] = useState<{
     message: string
     suggestAddon: boolean
@@ -523,11 +461,10 @@ function StoragePage() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
 
-  // Bộ nhớ tạm trong phiên để truy xuất tức thì không tốn token/credit
+  // Bộ nhớ tạm RAM (nhanh nhất trong phiên làm việc, không tốn token)
   const memoryCacheRef = useRef>(new Map())
 
   const hasPaidPlan = isPaidSubscriptionActive(subscription)
-
   const storageQuotaGb = subscription?.storageQuotaGb
     ? Number(subscription.storageQuotaGb)
     : 1
@@ -537,13 +474,56 @@ function StoragePage() {
     return (import.meta.env.VITE_OPENROUTER_API_KEY || '').trim()
   }
 
+  const getOrCreateTempCache = async (
+    file: FileItem,
+    currentChunk: number,
+    maxChars: number,
+    forceRefresh = false
+  ): Promise<TempDocCacheEntry> => {
+    const key = buildTempCacheKey(file, currentChunk)
+
+    if (!forceRefresh) {
+      const memHit = memoryCacheRef.current.get(key)
+      if (memHit) return memHit
+
+      const diskHit = readTempCache(key)
+      if (diskHit) {
+        memoryCacheRef.current.set(key, diskHit)
+        return diskHit
+      }
+    }
+
+    const extracted = await extractFileContentForAI(file, maxChars, currentChunk)
+    const entry: TempDocCacheEntry = {
+      key,
+      filePath: file.fullPath,
+      fileName: file.name,
+      ext: file.ext,
+      chunkIndex: currentChunk,
+      extractedText: extracted.content,
+      extractionNote: extracted.fetchFailed
+        ? `${extracted.note} (CORS)`
+        : extracted.note,
+      usableText: extracted.usableText,
+      cachedAt: Date.now(),
+      answers: {},
+    }
+
+    memoryCacheRef.current.set(key, entry)
+    writeTempCache(entry)
+    return entry
+  }
+
   const fetchUserFiles = useCallback(
     async (uid: string, quotaGbLabel = storageQuotaGb) => {
       try {
         const listRef = ref(storage, `documents/${uid}/`)
         const res = await listAll(listRef)
         const filePromises = res.items.map(async (itemRef: StorageReference) => {
-          const url = await getDownloadURL(itemRef)
+          const [url, meta] = await Promise.all([
+            getDownloadURL(itemRef),
+            getMetadata(itemRef).catch(() => null),
+          ])
           const originalName = itemRef.name.includes('_')
             ? itemRef.name.substring(itemRef.name.indexOf('_') + 1)
             : itemRef.name
@@ -551,11 +531,13 @@ function StoragePage() {
           const ext = getFileExt(originalName)
           const isImage = IMAGE_EXTS.has(ext)
           const isAudioOrVideo = MEDIA_EXTS.has(ext)
+          const sizeBytes = meta?.size ? Number(meta.size) : undefined
 
           return {
             name: originalName,
             url,
-            size: `Hạn mức ${quotaGbLabel} GB`,
+            size: sizeBytes ? formatBytes(sizeBytes) : `Hạn mức ${quotaGbLabel} GB`,
+            sizeBytes,
             fullPath: itemRef.fullPath,
             isImage,
             isAudioOrVideo,
@@ -639,34 +621,70 @@ function StoragePage() {
     try {
       const fileRef = ref(storage, fileItem.fullPath)
       await deleteObject(fileRef)
-      if (selectedFile?.name === fileItem.name) {
+      clearTempCacheForFile(fileItem)
+      if (selectedFile?.fullPath === fileItem.fullPath) {
         setSelectedFile(null)
         setChatHistory([])
-        setExtractInfo('')
+        setCacheStatusLabel('')
       }
       if (currentUser) {
         fetchUserFiles(currentUser.uid)
       }
-      toast.success('Đã xóa tài liệu khỏi kho.')
+      toast.success('Đã xóa tài liệu và bộ nhớ tạm liên quan.')
     } catch (error) {
       console.error('Lỗi khi xóa file:', error)
       toast.error('Không thể xóa tài liệu này.')
     }
   }
 
-  const callOpenRouterWithStorageFile = async (
+  const callOpenRouterWithTempCache = async (
     file: FileItem,
     promptText: string,
     mode: AiModelModeId,
     isFreeFallback: boolean,
-    extracted: ExtractedDocResult
-  ): Promise<string> => {
+    currentChunk: number,
+    forceRefresh = false
+  ): Promise<{ text: string; fromCache: boolean }> => {
+    const maxChars = mode === 'deep' ? 36000 : mode === 'balanced' ? 22000 : 12000
+    const cacheEntry = await getOrCreateTempCache(
+      file,
+      currentChunk,
+      maxChars,
+      forceRefresh
+    )
+
+    setCacheStatusLabel(
+      `${cacheEntry.extractionNote} · Bộ nhớ tạm sẵn sàng`
+    )
+
+    const answerKey = `${mode}:${hashText(promptText.trim().toLowerCase())}`
+    if (!forceRefresh && cacheEntry.answers[answerKey]) {
+      return { text: cacheEntry.answers[answerKey], fromCache: true }
+    }
+
+    // Chặn trả lời giả lập nếu file không phải ảnh và không bóc được văn bản đọc hiểu
+    if (!file.isImage && !cacheEntry.usableText) {
+      return {
+        text:
+          `⚠️ Chưa đọc được nội dung văn bản rõ ràng từ "${file.name}" (${cacheEntry.extractionNote}). ` +
+          `Hệ thống đã tắt chế độ suy đoán từ tên file để tránh trả lời sai/giả lập. ` +
+          `Bạn có thể thử chuyển sang phân đoạn kế tiếp, hoặc bật endpoint đọc file gốc/OCR ở server.`,
+        fromCache: false,
+      }
+    }
+
     const apiKey = getOpenRouterApiKey()
     if (!apiKey) {
-      return '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages.'
+      return {
+        text: '⚠️ Chưa cấu hình VITE_OPENROUTER_API_KEY trên Cloudflare Pages.',
+        fromCache: false,
+      }
     }
     if (!apiKey.startsWith('sk-or-')) {
-      return '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter (cần bắt đầu bằng "sk-or-").'
+      return {
+        text: '⚠️ VITE_OPENROUTER_API_KEY chưa đúng định dạng OpenRouter.',
+        fromCache: false,
+      }
     }
 
     const userContent: Array<Record<string, unknown>> = []
@@ -678,15 +696,10 @@ function StoragePage() {
     }
 
     const instruction = file.isImage
-      ? `Hãy phân tích kỹ hình ảnh "${file.name}" và thực hiện yêu cầu: ${promptText}`
-      : extracted.content
-        ? `Tệp: "${file.name}" (${extracted.note}).\nNội dung trích xuất:\n"""\n${extracted.content}\n"""\n\nYêu cầu: ${promptText}`
-        : `Tệp: "${file.name}" (${extracted.note}). Không tự bịa nội dung tài liệu nếu chưa có văn bản; chỉ trả lời ngắn gọn trạng thái và hướng dẫn tiếp theo.`
+      ? `Phân tích trực tiếp hình ảnh "${file.name}" theo yêu cầu: ${promptText}`
+      : `Tệp: "${file.name}" (${cacheEntry.extractionNote}).\nNội dung từ bộ nhớ tạm:\n"""\n${cacheEntry.extractedText.slice(0, maxChars)}\n"""\n\nYêu cầu: ${promptText}`
 
-    userContent.push({
-      type: 'text',
-      text: instruction,
-    })
+    userContent.push({ type: 'text', text: instruction })
 
     const modelsToTry = isFreeFallback
       ? FREE_FALLBACK_MODELS
@@ -716,12 +729,9 @@ function StoragePage() {
                 {
                   role: 'system',
                   content:
-                    'Bạn là trợ lý phân tích tài liệu của sinhHAI. Chỉ phân tích dựa trên nội dung thực tế được cung cấp, tuyệt đối không bịa hoặc giả lập nội dung tệp. Trả lời rõ ràng bằng tiếng Việt.',
+                    'Bạn là trợ lý phân tích tài liệu của sinhHAI. Chỉ trả lời dựa trên dữ liệu có thật trong tệp/bộ nhớ tạm; tuyệt đối không bịa hoặc suy đoán nội dung khi thiếu dữ liệu. Trình bày tiếng Việt rõ ràng.',
                 },
-                {
-                  role: 'user',
-                  content: userContent,
-                },
+                { role: 'user', content: userContent },
               ],
             }),
           }
@@ -730,7 +740,12 @@ function StoragePage() {
         const data = await response.json()
         if (response.ok) {
           const content = data?.choices?.[0]?.message?.content?.trim()
-          if (content) return content
+          if (content) {
+            cacheEntry.answers[answerKey] = content
+            memoryCacheRef.current.set(cacheEntry.key, cacheEntry)
+            writeTempCache(cacheEntry)
+            return { text: content, fromCache: false }
+          }
         }
 
         lastErrorMessage =
@@ -748,7 +763,8 @@ function StoragePage() {
     file: FileItem,
     promptText: string,
     appendUserMsg: boolean,
-    overrideChunk = chunkIndex
+    overrideChunk = chunkIndex,
+    forceRefresh = false
   ) => {
     if (!currentUser?.uid) {
       toast.error('Vui lòng đăng nhập để sử dụng AI phân tích tài liệu.')
@@ -761,55 +777,20 @@ function StoragePage() {
           'Tính năng Phân tích tài liệu AI chỉ mở cho tài khoản đã đăng ký gói cước trả phí.',
         suggestAddon: true,
       })
-      toast.error(
-        'Vui lòng đăng ký gói cước để mở khóa 3 chế độ Nhanh / Cân bằng / Chuyên sâu.'
-      )
+      toast.error('Vui lòng đăng ký gói cước để mở khóa 3 chế độ AI.')
       return
     }
 
     if (appendUserMsg) {
       setChatHistory((prev) => [
         ...prev,
-        {
-          id: `${Date.now()}-u`,
-          role: 'user',
-          text: promptText,
-        },
+        { id: `${Date.now()}-u`, role: 'user', text: promptText },
       ])
     }
 
     setAnalyzing(true)
 
     try {
-      const cacheKey = buildCacheKey(
-        currentUser.uid,
-        file.fullPath,
-        selectedMode,
-        overrideChunk,
-        promptText
-      )
-
-      // 1. Kiểm tra bộ nhớ tạm (RAM -> localStorage) trước khi trừ Credit
-      const memCached = memoryCacheRef.current.get(cacheKey)
-      const localCached = memCached || readLocalCache(cacheKey)
-      if (localCached) {
-        memoryCacheRef.current.set(cacheKey, localCached)
-        setQuotaNotice(null)
-        setChatHistory((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-cache`,
-            role: 'ai',
-            text: localCached.answer,
-            modeUsed: localCached.modeUsed,
-            sourceUsed: 'cache',
-          },
-        ])
-        toast.info('Đã tải từ bộ nhớ tạm (không tốn Credit)')
-        return
-      }
-
-      // 2. Kiểm tra quota/credit thật
       const quotaCheck = await checkAiQuotaForMode(
         currentUser.uid,
         selectedMode,
@@ -821,7 +802,7 @@ function StoragePage() {
         setQuotaNotice({
           message:
             quotaCheck.reason ||
-            'Hết credit/hạn mức kỳ này. Vui lòng mua thêm gói bổ sung để tiếp tục.',
+            'Hết credit/hạn mức kỳ này. Vui lòng mua thêm gói bổ sung.',
           suggestAddon: quotaCheck.shouldSuggestAddon ?? true,
         })
         setChatHistory((prev) => [
@@ -838,81 +819,45 @@ function StoragePage() {
       const effectiveMode: AiModelModeId =
         quotaCheck.source === 'free_fallback' ? 'economy' : selectedMode
 
-      const maxChars =
-        effectiveMode === 'deep'
-          ? 36000
-          : effectiveMode === 'balanced'
-            ? 20000
-            : 10000
-
-      const extracted = await extractFileContentForAI(
-        file,
-        maxChars,
-        overrideChunk
-      )
-      setExtractInfo(extracted.note)
-
-      if (extracted.isBinaryUnparsedPdf && !file.isImage) {
-        setChatHistory((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-pdf`,
-            role: 'ai',
-            text: `⚠️ Tệp "${file.name}" là PDF nén/scan nên trình duyệt chưa trích xuất trực tiếp được văn bản thuần (tránh trả lời suy đoán sai). Bạn có thể bấm "Mở tài liệu gốc" hoặc dùng tài liệu DOCX/RTF/TXT/ảnh.`,
-            modeUsed: effectiveMode,
-          },
-        ])
-        return
-      }
-
-      const answer = await callOpenRouterWithStorageFile(
+      const result = await callOpenRouterWithTempCache(
         file,
         promptText,
         effectiveMode,
         quotaCheck.source === 'free_fallback',
-        extracted
+        overrideChunk,
+        forceRefresh
       )
 
-      await consumeAiCredits(
-        currentUser.uid,
-        quotaCheck.requiredCredits,
-        quotaCheck.source
-      )
-
-      const updatedSub = await getUserSubscription(currentUser.uid)
-      setSubscription(updatedSub)
-      setQuotaNotice(null)
-
-      const entry: CachedAnalysisEntry = {
-        answer,
-        modeUsed: effectiveMode,
-        savedAt: Date.now(),
+      // Chỉ trừ credit khi gọi model thật (không trừ khi đọc lại từ bộ nhớ tạm)
+      if (!result.fromCache) {
+        await consumeAiCredits(
+          currentUser.uid,
+          quotaCheck.requiredCredits,
+          quotaCheck.source
+        )
+        const updatedSub = await getUserSubscription(currentUser.uid)
+        setSubscription(updatedSub)
       }
-      memoryCacheRef.current.set(cacheKey, entry)
-      writeLocalCache(cacheKey, entry)
 
+      setQuotaNotice(null)
       setChatHistory((prev) => [
         ...prev,
         {
           id: `${Date.now()}-ai`,
           role: 'ai',
-          text: answer,
+          text: result.text,
           modeUsed: effectiveMode,
           sourceUsed:
             quotaCheck.source === 'free_fallback' ? 'free_fallback' : 'paid_plan',
+          fromCache: result.fromCache,
         },
       ])
     } catch (error: unknown) {
-      console.error('Lỗi khi phân tích tài liệu qua OpenRouter:', error)
-      const message =
-        error instanceof Error ? error.message : 'Vui lòng thử lại.'
+      const msg = error instanceof Error ? error.message : 'Vui lòng thử lại.'
+      console.error('Lỗi khi phân tích tài liệu:', error)
       setChatHistory((prev) => [
         ...prev,
-        {
-          id: `${Date.now()}-err`,
-          role: 'ai',
-          text: `⚠️ Lỗi phân tích tài liệu: ${message}`,
-        },
+        { id: `${Date.now()}-err`, role: 'ai', text: `⚠️ Lỗi phân tích: ${msg}` },
       ])
     } finally {
       setAnalyzing(false)
@@ -923,22 +868,23 @@ function StoragePage() {
     setSelectedFile(file)
     setChunkIndex(0)
     setChatHistory([])
-    setExtractInfo('')
     await executeDocumentAnalysis(
       file,
-      'Phân tích chi tiết tài liệu này theo yêu cầu, tóm tắt cấu trúc, điểm cốt lõi, số liệu quan trọng và đề xuất hành động.',
+      'Tóm tắt cấu trúc, ý chính, số liệu quan trọng và đầu việc có thật trong tài liệu.',
       false,
-      0
+      0,
+      false
     )
   }
 
-  const sendAIRequest = async (promptText: string) => {
+  const sendAIRequest = async (promptText: string, forceRefresh = false) => {
     if (!promptText.trim() || !selectedFile || analyzing) return
     await executeDocumentAnalysis(
       selectedFile,
       promptText.trim(),
       true,
-      chunkIndex
+      chunkIndex,
+      forceRefresh
     )
   }
 
@@ -947,7 +893,7 @@ function StoragePage() {
     if (!userPrompt.trim() || analyzing) return
     const q = userPrompt
     setUserPrompt('')
-    sendAIRequest(q)
+    sendAIRequest(q, false)
   }
 
   const handleCopyResult = async (msg: ChatMessage) => {
@@ -1023,7 +969,7 @@ function StoragePage() {
               Thư viện & Kho tài liệu AI
             </h1>
             <p className='text-xs text-muted-foreground sm:text-sm'>
-              Kho lưu trữ {storageQuotaGb} GB & phân tích đa định dạng có bộ nhớ tạm không tốn Credit.
+              Kho lưu trữ {storageQuotaGb} GB · Bộ nhớ tạm 24h không tốn token khi truy xuất lại.
             </p>
           </div>
 
@@ -1047,7 +993,7 @@ function StoragePage() {
                 className='hidden'
                 onChange={handleFileUpload}
                 disabled={uploading}
-                accept='.pdf,.doc,.docx,.rtf,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.epub,.png,.jpg,.jpeg,.webp,.mp3,.mp4'
+                accept='.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.txt,.md,.csv,.json,.epub,.png,.jpg,.jpeg,.webp,.mp3,.mp4'
               />
             </label>
           </div>
@@ -1110,11 +1056,11 @@ function StoragePage() {
               <div className='flex-1 overflow-y-auto pr-1'>
                 {viewMode === 'grid' ? (
                   <div className='grid grid-cols-2 gap-3'>
-                    {files.map((file, index) => (
+                    {files.map((file) => (
                       <div
-                        key={index}
+                        key={file.fullPath}
                         className={`flex cursor-pointer flex-col justify-between rounded-xl border bg-background p-3 shadow-2xs transition-all hover:border-purple-500 ${
-                          selectedFile?.name === file.name
+                          selectedFile?.fullPath === file.fullPath
                             ? 'bg-purple-50/20 ring-2 ring-purple-600'
                             : 'border-purple-600/20'
                         }`}
@@ -1161,9 +1107,9 @@ function StoragePage() {
                   </div>
                 ) : (
                   <div className='space-y-3'>
-                    {files.map((file, index) => (
+                    {files.map((file) => (
                       <div
-                        key={index}
+                        key={file.fullPath}
                         className='flex flex-col gap-2 rounded-lg border border-purple-600/20 bg-background p-3'
                       >
                         <div className='flex items-center gap-2 overflow-hidden'>
@@ -1180,7 +1126,7 @@ function StoragePage() {
                               onClick={() => handleStartAnalysis(file)}
                             >
                               <Sparkles className='mr-1 size-3' />
-                              {selectedFile?.name === file.name ? 'Đang chọn' : 'Phân tích'}
+                              {selectedFile?.fullPath === file.fullPath ? 'Đang chọn' : 'Phân tích'}
                             </Button>
                             <a href={file.url} target='_blank' rel='noopener noreferrer'>
                               <Button size='icon' variant='ghost' className='h-7 w-7'>
@@ -1211,17 +1157,40 @@ function StoragePage() {
               <h2 className='flex items-center gap-2 text-base font-semibold text-purple-700 dark:text-purple-300 sm:text-lg'>
                 <Sparkles className='size-5 shrink-0' /> Trợ lý AI đọc tài liệu chuyên sâu
               </h2>
-              {selectedFile && (
-                <a href={selectedFile.url} target='_blank' rel='noopener noreferrer'>
+              <div className='flex items-center gap-2'>
+                {selectedFile && (
                   <Button
+                    type='button'
                     size='sm'
                     variant='outline'
-                    className='h-7 gap-1 border-purple-600/35 text-xs hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                    disabled={analyzing}
+                    onClick={() => {
+                      clearTempCacheForFile(selectedFile)
+                      executeDocumentAnalysis(
+                        selectedFile,
+                        'Đọc lại tệp mới nhất và tóm tắt cấu trúc, ý chính.',
+                        false,
+                        chunkIndex,
+                        true
+                      )
+                    }}
+                    className='h-7 gap-1 border-purple-600/35 text-xs'
                   >
-                    <ExternalLink size={12} /> Mở tài liệu gốc
+                    <RotateCcw size={12} /> Làm mới cache
                   </Button>
-                </a>
-              )}
+                )}
+                {selectedFile && (
+                  <a href={selectedFile.url} target='_blank' rel='noopener noreferrer'>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      className='h-7 gap-1 border-purple-600/35 text-xs hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                    >
+                      <ExternalLink size={12} /> Mở tài liệu gốc
+                    </Button>
+                  </a>
+                )}
+              </div>
             </div>
 
             {!loadingSub && !hasPaidPlan && (
@@ -1284,9 +1253,10 @@ function StoragePage() {
                       setChunkIndex(next)
                       executeDocumentAnalysis(
                         selectedFile,
-                        'Tiếp tục phân tích phân đoạn trước.',
+                        'Tóm tắt phân đoạn trước.',
                         true,
-                        next
+                        next,
+                        false
                       )
                     }}
                   >
@@ -1304,9 +1274,10 @@ function StoragePage() {
                       setChunkIndex(next)
                       executeDocumentAnalysis(
                         selectedFile,
-                        'Đọc tiếp phân đoạn nặng kế tiếp và tổng hợp.',
+                        'Tóm tắt phân đoạn kế tiếp.',
                         true,
-                        next
+                        next,
+                        false
                       )
                     }}
                   >
@@ -1316,9 +1287,10 @@ function StoragePage() {
               )}
             </div>
 
-            {extractInfo && (
-              <div className='mb-2 text-[11px] text-muted-foreground'>
-                {extractInfo} · Bộ nhớ tạm 24h bật
+            {cacheStatusLabel && (
+              <div className='mb-2 flex items-center gap-1.5 text-[11px] text-muted-foreground'>
+                <Database className='size-3.5 text-purple-600' />
+                <span>{cacheStatusLabel}</span>
               </div>
             )}
 
@@ -1330,9 +1302,7 @@ function StoragePage() {
                   variant='outline'
                   className='h-7 gap-1 text-xs'
                   disabled={analyzing}
-                  onClick={() =>
-                    sendAIRequest('Tóm tắt nhanh các ý chính và kết luận.')
-                  }
+                  onClick={() => sendAIRequest('Tóm tắt nhanh các ý chính và kết luận.')}
                 >
                   <FileSpreadsheet className='size-3.5' /> Tóm tắt nhanh
                 </Button>
@@ -1342,11 +1312,7 @@ function StoragePage() {
                   variant='outline'
                   className='h-7 gap-1 text-xs'
                   disabled={analyzing}
-                  onClick={() =>
-                    sendAIRequest(
-                      'Trích xuất từ khóa, thuật ngữ và thực thể quan trọng.'
-                    )
-                  }
+                  onClick={() => sendAIRequest('Trích xuất từ khóa, thuật ngữ và thực thể quan trọng.')}
                 >
                   <BookOpen className='size-3.5' /> Trích xuất từ khóa
                 </Button>
@@ -1356,9 +1322,7 @@ function StoragePage() {
                   variant='outline'
                   className='h-7 gap-1 text-xs'
                   disabled={analyzing}
-                  onClick={() =>
-                    sendAIRequest('Tạo bộ câu hỏi ôn tập kèm đáp án giải thích.')
-                  }
+                  onClick={() => sendAIRequest('Tạo bộ câu hỏi ôn tập kèm đáp án giải thích.')}
                 >
                   <HelpCircle className='size-3.5' /> Tạo câu hỏi ôn tập
                 </Button>
@@ -1368,8 +1332,7 @@ function StoragePage() {
             <div className='mb-3 flex-1 space-y-3 overflow-y-auto rounded-lg border bg-muted/30 p-3'>
               {analyzing && (
                 <div className='flex items-center gap-2 text-xs text-purple-600'>
-                  <Loader2 className='size-4 animate-spin' /> Đang đọc & phân tích
-                  tài liệu...
+                  <Loader2 className='size-4 animate-spin' /> Đang đọc & phân tích tài liệu...
                 </div>
               )}
 
@@ -1389,9 +1352,9 @@ function StoragePage() {
                         : 'border bg-background text-foreground'
                     }`}
                   >
-                    {msg.role === 'ai' && msg.sourceUsed === 'cache' && (
-                      <div className='mb-1 text-[10px] font-medium text-purple-600'>
-                        Từ bộ nhớ tạm (không tốn Credit)
+                    {msg.role === 'ai' && msg.fromCache && (
+                      <div className='mb-1.5 inline-flex items-center gap-1 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-medium text-purple-800 dark:bg-purple-900/50 dark:text-purple-200'>
+                        <Database className='size-3' /> Từ bộ nhớ tạm (không tốn credit)
                       </div>
                     )}
                     <div className='whitespace-pre-wrap'>{msg.text}</div>
@@ -1404,11 +1367,7 @@ function StoragePage() {
                           className='h-6 gap-1 px-2 text-[11px]'
                           onClick={() => handleCopyResult(msg)}
                         >
-                          {copiedId === msg.id ? (
-                            <Check className='size-3' />
-                          ) : (
-                            <Copy className='size-3' />
-                          )}
+                          {copiedId === msg.id ? <Check className='size-3' /> : <Copy className='size-3' />}
                           Sao chép
                         </Button>
                         <Button
@@ -1452,9 +1411,7 @@ function StoragePage() {
               />
               <Button
                 type='submit'
-                disabled={
-                  !selectedFile || analyzing || !hasPaidPlan || !userPrompt.trim()
-                }
+                disabled={!selectedFile || analyzing || !hasPaidPlan || !userPrompt.trim()}
                 className='h-10 gap-1.5 bg-purple-600 text-white hover:bg-purple-700'
               >
                 <Send className='size-4' /> Gửi
