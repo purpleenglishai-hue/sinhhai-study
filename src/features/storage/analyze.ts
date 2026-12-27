@@ -2,6 +2,7 @@ export interface Env {
   GEMINI_API_KEY: string
   OPENROUTER_API_KEY?: string
   FIREBASE_PROJECT_ID?: string
+  IDEMPOTENCY_KV?: KVNamespace // tuỳ chọn: gắn KV nếu có
 }
 
 type Mode = 'economy' | 'balanced' | 'deep'
@@ -47,6 +48,19 @@ function json(data: unknown, status = 200) {
     status,
     headers: { 'Content-Type': 'application/json', ...corsHeaders() },
   })
+}
+
+function decodeJwtPayload(token: string): { sub?: string; aud?: string; exp?: number } | null {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const pad = base64.length % 4 ? '='.repeat(4 - (base64.length % 4)) : ''
+    const raw = atob(base64 + pad)
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
 }
 
 function inferMimeType(ext: string, fallback?: string): string {
@@ -104,9 +118,7 @@ async function uploadToGeminiFilesApi(
       body: JSON.stringify({ file: { display_name: displayName } }),
     }
   )
-  if (!startRes.ok) {
-    throw new Error(`Gemini Files start failed: ${await startRes.text()}`)
-  }
+  if (!startRes.ok) throw new Error(`Gemini Files start failed: ${await startRes.text()}`)
   const uploadUrl = startRes.headers.get('x-goog-upload-url')
   if (!uploadUrl) throw new Error('Missing Gemini upload URL')
 
@@ -119,43 +131,27 @@ async function uploadToGeminiFilesApi(
     },
     body: bytes,
   })
-  if (!uploadRes.ok) {
-    throw new Error(`Gemini Files upload failed: ${await uploadRes.text()}`)
-  }
-  const uploaded = (await uploadRes.json()) as {
-    file?: { uri?: string; mimeType?: string }
-  }
+  if (!uploadRes.ok) throw new Error(`Gemini Files upload failed: ${await uploadRes.text()}`)
+  const uploaded = (await uploadRes.json()) as { file?: { uri?: string; mimeType?: string } }
   if (!uploaded.file?.uri) throw new Error('Gemini Files missing URI')
   return { uri: uploaded.file.uri, mimeType: uploaded.file.mimeType || mimeType }
 }
 
-async function callGemini(
-  apiKey: string,
-  model: string,
-  payload: AnalyzePayload
-): Promise<string> {
+async function callGemini(apiKey: string, model: string, payload: AnalyzePayload): Promise<string> {
   const parts: Array<Record<string, unknown>> = []
 
   if (payload.file?.url) {
     const fileRes = await fetch(payload.file.url, { cache: 'no-store' })
-    if (!fileRes.ok) {
-      throw new Error(`Không tải được tệp từ Storage (HTTP ${fileRes.status})`)
-    }
+    if (!fileRes.ok) throw new Error(`Không tải được tệp từ Storage (HTTP ${fileRes.status})`)
     const mimeType = inferMimeType(payload.file.ext, payload.file.mimeType)
-    const sizeBytes = payload.file.sizeBytes ?? Number(fileRes.headers.get('content-length') || 0)
+    const bytes = new Uint8Array(await fileRes.arrayBuffer())
+    const sizeBytes = payload.file.sizeBytes ?? bytes.byteLength
 
-    // <= 15MB dùng inline_data, lớn hơn dùng Gemini Files API
-    if (sizeBytes > 0 && sizeBytes <= 15 * 1024 * 1024) {
-      const bytes = new Uint8Array(await fileRes.arrayBuffer())
-      parts.push({
-        inline_data: { mime_type: mimeType, data: toBase64(bytes) },
-      })
+    if (sizeBytes <= 15 * 1024 * 1024) {
+      parts.push({ inline_data: { mime_type: mimeType, data: toBase64(bytes) } })
     } else {
-      const bytes = new Uint8Array(await fileRes.arrayBuffer())
       const uploaded = await uploadToGeminiFilesApi(apiKey, bytes, mimeType, payload.file.name)
-      parts.push({
-        file_data: { file_uri: uploaded.uri, mimeType: uploaded.mimeType },
-      })
+      parts.push({ file_data: { file_uri: uploaded.uri, mimeType: uploaded.mimeType } })
     }
   }
 
@@ -194,16 +190,13 @@ async function callGemini(
     error?: { message?: string }
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
   }
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Gemini API error ${res.status}`)
-  }
+  if (!res.ok) throw new Error(data?.error?.message || `Gemini API error ${res.status}`)
 
   const text =
     data?.candidates?.[0]?.content?.parts
       ?.map((p) => p.text || '')
       .join('')
       .trim() || ''
-
   if (!text) throw new Error('Gemini trả về nội dung rỗng')
   return text
 }
@@ -214,11 +207,7 @@ async function callOpenRouterFallback(
   payload: AnalyzePayload
 ): Promise<string> {
   const messages = [
-    {
-      role: 'system',
-      content:
-        'Bạn là trợ lý phân tích tài liệu của sinhHAI. Trả lời tiếng Việt rõ ràng, chính xác.',
-    },
+    { role: 'system', content: 'Bạn là trợ lý phân tích tài liệu của sinhHAI. Trả lời tiếng Việt rõ ràng.' },
     ...(payload.history || []).slice(-6),
     {
       role: 'user',
@@ -248,54 +237,55 @@ async function callOpenRouterFallback(
 
 export const onRequest: PagesFunction<Env> = async (context) => {
   const { request, env } = context
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders() })
-  }
-  if (request.method !== 'POST') {
-    return json({ error: 'Method not allowed' }, 405)
-  }
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() })
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405)
 
   const authHeader = request.headers.get('Authorization') || ''
-  if (!authHeader.startsWith('Bearer ')) {
-    return json({ error: 'Thiếu Firebase ID token' }, 401)
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+  const claims = decodeJwtPayload(token)
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (!claims?.sub || (claims.exp && claims.exp < nowSec)) {
+    return json({ error: 'Firebase ID token không hợp lệ hoặc hết hạn' }, 401)
+  }
+  if (env.FIREBASE_PROJECT_ID && claims.aud && claims.aud !== env.FIREBASE_PROJECT_ID) {
+    return json({ error: 'Sai project Firebase ID token' }, 401)
   }
 
   const payload = (await request.json()) as AnalyzePayload
-  if (!payload?.prompt?.trim()) {
-    return json({ error: 'Thiếu nội dung yêu cầu phân tích' }, 400)
+  if (!payload?.prompt?.trim()) return json({ error: 'Thiếu nội dung yêu cầu phân tích' }, 400)
+
+  const idemKey = payload.idempotencyKey || request.headers.get('X-Idempotency-Key') || ''
+  if (env.IDEMPOTENCY_KV && idemKey && !payload.forceRefresh) {
+    const cached = await env.IDEMPOTENCY_KV.get(`idem:${claims.sub}:${idemKey}`)
+    if (cached) {
+      return json({ ...JSON.parse(cached), deduplicated: true })
+    }
   }
 
   const mode: Mode = payload.mode || 'balanced'
   const geminiModel = GEMINI_MODELS[mode]
 
   try {
-    if (!env.GEMINI_API_KEY) {
-      throw new Error('Chưa cấu hình GEMINI_API_KEY secret trên Cloudflare')
-    }
+    if (!env.GEMINI_API_KEY) throw new Error('Chưa cấu hình GEMINI_API_KEY secret trên Cloudflare')
     const text = await callGemini(env.GEMINI_API_KEY, geminiModel, payload)
-    return json({
-      text,
-      provider: 'gemini' as const,
-      modelUsed: geminiModel,
-      idempotencyKey: payload.idempotencyKey,
-    })
+    const result = { text, provider: 'gemini' as const, modelUsed: geminiModel, idempotencyKey: idemKey }
+    if (env.IDEMPOTENCY_KV && idemKey) {
+      await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), { expirationTtl: 600 })
+    }
+    return json(result)
   } catch (geminiErr) {
-    // Fallback sang OpenRouter paid nếu có key (đặc biệt cho câu hỏi text/không phải media nặng)
     if (env.OPENROUTER_API_KEY) {
       try {
         const orModel = OPENROUTER_MODELS[mode]
         const text = await callOpenRouterFallback(env.OPENROUTER_API_KEY, orModel, payload)
-        return json({
-          text,
-          provider: 'openrouter' as const,
-          modelUsed: orModel,
-          idempotencyKey: payload.idempotencyKey,
-        })
+        const result = { text, provider: 'openrouter' as const, modelUsed: orModel, idempotencyKey: idemKey }
+        if (env.IDEMPOTENCY_KV && idemKey) {
+          await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), { expirationTtl: 600 })
+        }
+        return json(result)
       } catch (orErr) {
         return json(
-          {
-            error: `Gemini lỗi: ${(geminiErr as Error).message} | OpenRouter lỗi: ${(orErr as Error).message}`,
-          },
+          { error: `Gemini lỗi: ${(geminiErr as Error).message} | OpenRouter lỗi: ${(orErr as Error).message}` },
           502
         )
       }
