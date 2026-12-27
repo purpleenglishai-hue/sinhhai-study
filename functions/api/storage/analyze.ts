@@ -52,6 +52,10 @@ function json(data: unknown, status = 200) {
   })
 }
 
+function sanitizeErrorText(raw: string, maxLen = 180): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen)
+}
+
 function decodeJwtPayload(token: string): { sub?: string; aud?: string; exp?: number } | null {
   try {
     const parts = token.split('.')
@@ -157,10 +161,11 @@ async function uploadToGeminiFilesApi(
   displayName: string
 ): Promise<{ uri: string; mimeType: string }> {
   const startRes = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
+    'https://generativelanguage.googleapis.com/upload/v1beta/files',
     {
       method: 'POST',
       headers: {
+        'x-goog-api-key': apiKey,
         'X-Goog-Upload-Protocol': 'resumable',
         'X-Goog-Upload-Command': 'start',
         'X-Goog-Upload-Header-Content-Length': String(bytes.byteLength),
@@ -171,11 +176,12 @@ async function uploadToGeminiFilesApi(
     },
     15000
   )
+  const startText = await startRes.text()
   if (!startRes.ok) {
-    throw new Error(`Files API start ${startRes.status}`)
+    throw new Error(`Files API start ${startRes.status}: ${sanitizeErrorText(startText, 120)}`)
   }
   const uploadUrl = startRes.headers.get('x-goog-upload-url')
-  if (!uploadUrl) throw new Error('Thiếu upload URL')
+  if (!uploadUrl) throw new Error('Thiếu upload URL từ Files API')
 
   const uploadRes = await fetchWithTimeout(
     uploadUrl,
@@ -192,10 +198,10 @@ async function uploadToGeminiFilesApi(
   )
   const uploadText = await uploadRes.text()
   if (!uploadRes.ok) {
-    throw new Error(`Files API upload ${uploadRes.status}`)
+    throw new Error(`Files API upload ${uploadRes.status}: ${sanitizeErrorText(uploadText, 120)}`)
   }
   const uploaded = JSON.parse(uploadText) as { file?: { uri?: string; mimeType?: string } }
-  if (!uploaded.file?.uri) throw new Error('Thiếu file URI')
+  if (!uploaded.file?.uri) throw new Error('Thiếu file URI từ Files API')
   return { uri: uploaded.file.uri, mimeType: uploaded.file.mimeType || mimeType }
 }
 
@@ -227,10 +233,13 @@ async function callGeminiWithModel(
   })
 
   const res = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify({
         contents: [{ role: 'user', parts }],
         generationConfig: {
@@ -244,17 +253,18 @@ async function callGeminiWithModel(
 
   const rawText = await res.text()
   let data: {
-    error?: { message?: string }
+    error?: { message?: string; status?: string }
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
   } = {}
   try {
     data = rawText ? JSON.parse(rawText) : {}
   } catch {
-    throw new Error(`Gemini HTTP ${res.status}`)
+    throw new Error(`Gemini HTTP ${res.status}: ${sanitizeErrorText(rawText, 120)}`)
   }
 
   if (!res.ok) {
-    throw new Error(data?.error?.message || `Gemini HTTP ${res.status}`)
+    const detail = data?.error?.message || data?.error?.status || `HTTP ${res.status}`
+    throw new Error(`Gemini ${res.status}: ${sanitizeErrorText(detail, 140)}`)
   }
 
   const text =
@@ -262,7 +272,7 @@ async function callGeminiWithModel(
       ?.map((p) => p.text || '')
       .join('')
       .trim() || ''
-  if (!text) throw new Error('Phản hồi rỗng')
+  if (!text) throw new Error('Phản hồi rỗng từ Gemini')
   return text
 }
 
@@ -283,7 +293,7 @@ export const onRequest: PagesFn<Env> = async (context) => {
     return json({ error: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại.' }, 401)
   }
   if (env.FIREBASE_PROJECT_ID && claims.aud && claims.aud !== env.FIREBASE_PROJECT_ID) {
-    return json({ error: 'Xác thực dự án không hợp lệ.' }, 401)
+    return json({ error: `Sai FIREBASE_PROJECT_ID (aud=${claims.aud})` }, 401)
   }
 
   const apiKey = env.GEMINI_API_KEY?.trim()
@@ -316,7 +326,8 @@ export const onRequest: PagesFn<Env> = async (context) => {
       try {
         const fileRes = await fetchWithTimeout(payload.file.url, { cache: 'no-store' }, 15000)
         if (!fileRes.ok) {
-          return json({ error: 'Không tải được tệp từ kho lưu trữ.' }, 502)
+          console.error('[storage/analyze] fetch file failed', fileRes.status, payload.file.fullPath)
+          return json({ error: `Không tải được tệp (HTTP ${fileRes.status}).` }, 502)
         }
         const bytes = new Uint8Array(await fileRes.arrayBuffer())
         const sizeBytes = payload.file.sizeBytes ?? bytes.byteLength
@@ -334,7 +345,9 @@ export const onRequest: PagesFn<Env> = async (context) => {
           fileNote =
             'Lưu ý: Tệp vượt giới hạn kích thước xử lý trực tiếp của máy chủ; hãy báo ngắn gọn để người dùng tách/nén tệp.'
         }
-      } catch {
+      } catch (fileErr) {
+        const reason = fileErr instanceof Error ? fileErr.message : String(fileErr)
+        console.error('[storage/analyze] file load error', payload.file.fullPath, reason)
         fileNote =
           'Lưu ý: Tạm thời không nạp được nội dung nhị phân của tệp; hãy phản hồi ngắn gọn và gợi ý thử lại.'
       }
@@ -343,6 +356,7 @@ export const onRequest: PagesFn<Env> = async (context) => {
 
   const mode: Mode = payload.mode || 'balanced'
   const candidateModels = GEMINI_MODELS_BY_MODE[mode]
+  const errors: string[] = []
 
   for (const modelName of candidateModels) {
     try {
@@ -353,10 +367,19 @@ export const onRequest: PagesFn<Env> = async (context) => {
         modelUsed: modelName,
         idempotencyKey: payload.idempotencyKey || '',
       })
-    } catch {
-      continue
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      console.error(`[storage/analyze] model ${modelName} failed:`, reason)
+      errors.push(`${modelName}: ${sanitizeErrorText(reason, 120)}`)
     }
   }
 
-  return json({ error: 'Dịch vụ phân tích đang bận, vui lòng thử lại.' }, 502)
+  const summary = sanitizeErrorText(errors[0] || 'Dịch vụ phân tích đang bận, vui lòng thử lại.', 170)
+  return json(
+    {
+      error: summary,
+      details: errors,
+    },
+    502
+  )
 }
