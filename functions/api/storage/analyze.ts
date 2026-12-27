@@ -34,6 +34,9 @@ const GEMINI_MODELS_BY_MODE: Record<Mode, string[]> = {
   deep: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
 }
 
+const INLINE_MAX_BYTES = 4 * 1024 * 1024
+const FILES_API_MAX_BYTES = 20 * 1024 * 1024
+
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
@@ -62,7 +65,8 @@ function decodeJwtPayload(token: string): { sub?: string; aud?: string; exp?: nu
 }
 
 function inferMimeType(ext: string, fallback?: string): string {
-  if (fallback) return fallback
+  const clean = (fallback || '').split(';')[0].trim()
+  if (clean && clean !== 'application/octet-stream') return clean
   const map: Record<string, string> = {
     '.pdf': 'application/pdf',
     '.png': 'image/png',
@@ -78,15 +82,47 @@ function inferMimeType(ext: string, fallback?: string): string {
     '.mp4': 'video/mp4',
     '.mov': 'video/quicktime',
     '.webm': 'video/webm',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     '.csv': 'text/csv',
     '.txt': 'text/plain',
     '.md': 'text/markdown',
     '.json': 'application/json',
   }
-  return map[(ext || '').toLowerCase()] || 'application/octet-stream'
+  return map[(ext || '').toLowerCase()] || ''
+}
+
+function isGeminiDirectSupported(ext: string, mimeType: string): boolean {
+  const e = (ext || '').toLowerCase()
+  if (
+    [
+      '.pdf',
+      '.png',
+      '.jpg',
+      '.jpeg',
+      '.jfif',
+      '.webp',
+      '.gif',
+      '.mp3',
+      '.wav',
+      '.m4a',
+      '.ogg',
+      '.mp4',
+      '.mov',
+      '.webm',
+      '.csv',
+      '.txt',
+      '.md',
+      '.json',
+    ].includes(e)
+  ) {
+    return true
+  }
+  return (
+    mimeType.startsWith('image/') ||
+    mimeType.startsWith('audio/') ||
+    mimeType.startsWith('video/') ||
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/pdf'
+  )
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -104,13 +140,23 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 20000): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function uploadToGeminiFilesApi(
   apiKey: string,
   bytes: Uint8Array,
   mimeType: string,
   displayName: string
 ): Promise<{ uri: string; mimeType: string }> {
-  const startRes = await fetch(
+  const startRes = await fetchWithTimeout(
     `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
@@ -122,33 +168,34 @@ async function uploadToGeminiFilesApi(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ file: { display_name: displayName } }),
-    }
+    },
+    15000
   )
-  const startText = await startRes.text()
   if (!startRes.ok) {
-    throw new Error(`Files API start (${startRes.status}): ${startText.slice(0, 240)}`)
+    throw new Error(`Files API start ${startRes.status}`)
   }
   const uploadUrl = startRes.headers.get('x-goog-upload-url')
-  if (!uploadUrl) throw new Error('Thiếu x-goog-upload-url từ Gemini Files API')
+  if (!uploadUrl) throw new Error('Thiếu upload URL')
 
-  const uploadRes = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      'X-Goog-Upload-Command': 'upload, finalize',
-      'X-Goog-Upload-Offset': '0',
-      'Content-Type': mimeType,
+  const uploadRes = await fetchWithTimeout(
+    uploadUrl,
+    {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Command': 'upload, finalize',
+        'X-Goog-Upload-Offset': '0',
+        'Content-Type': mimeType,
+      },
+      body: toArrayBuffer(bytes),
     },
-    body: toArrayBuffer(bytes),
-  })
+    25000
+  )
   const uploadText = await uploadRes.text()
   if (!uploadRes.ok) {
-    throw new Error(`Files API upload (${uploadRes.status}): ${uploadText.slice(0, 240)}`)
+    throw new Error(`Files API upload ${uploadRes.status}`)
   }
-
-  const uploaded = JSON.parse(uploadText) as {
-    file?: { uri?: string; mimeType?: string }
-  }
-  if (!uploaded.file?.uri) throw new Error('Gemini Files API không trả về file.uri')
+  const uploaded = JSON.parse(uploadText) as { file?: { uri?: string; mimeType?: string } }
+  if (!uploaded.file?.uri) throw new Error('Thiếu file URI')
   return { uri: uploaded.file.uri, mimeType: uploaded.file.mimeType || mimeType }
 }
 
@@ -156,7 +203,8 @@ async function callGeminiWithModel(
   apiKey: string,
   model: string,
   payload: AnalyzePayload,
-  filePart: Record<string, unknown> | null
+  filePart: Record<string, unknown> | null,
+  fileNote?: string
 ): Promise<string> {
   const parts: Array<Record<string, unknown>> = []
   if (filePart) parts.push(filePart)
@@ -168,18 +216,17 @@ async function callGeminiWithModel(
 
   parts.push({
     text: [
-      payload.file
-        ? `Tệp đang phân tích: ${payload.file.name} (${payload.file.ext})`
-        : '',
-      historyText ? `Ngữ cảnh hội thoại gần đây:\n${historyText}` : '',
+      payload.file ? `Tệp: ${payload.file.name} (${payload.file.ext || 'file'})` : '',
+      fileNote || '',
+      historyText ? `Ngữ cảnh gần đây:\n${historyText}` : '',
       `Yêu cầu: ${payload.prompt}`,
-      'Trả lời bằng tiếng Việt rõ ràng, chính xác theo nội dung có thật trong tệp; không bịa số liệu.',
+      'Trả lời bằng tiếng Việt rõ ràng, mạch lạc, không bịa số liệu.',
     ]
       .filter(Boolean)
       .join('\n\n'),
   })
 
-  const res = await fetch(
+  const res = await fetchWithTimeout(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
@@ -188,10 +235,11 @@ async function callGeminiWithModel(
         contents: [{ role: 'user', parts }],
         generationConfig: {
           temperature: payload.mode === 'deep' ? 0.2 : 0.35,
-          maxOutputTokens: payload.mode === 'deep' ? 8192 : 4096,
+          maxOutputTokens: payload.mode === 'deep' ? 4096 : 2048,
         },
       }),
-    }
+    },
+    25000
   )
 
   const rawText = await res.text()
@@ -202,7 +250,7 @@ async function callGeminiWithModel(
   try {
     data = rawText ? JSON.parse(rawText) : {}
   } catch {
-    throw new Error(`Gemini trả về không phải JSON (${res.status}): ${rawText.slice(0, 200)}`)
+    throw new Error(`Gemini HTTP ${res.status}`)
   }
 
   if (!res.ok) {
@@ -214,7 +262,7 @@ async function callGeminiWithModel(
       ?.map((p) => p.text || '')
       .join('')
       .trim() || ''
-  if (!text) throw new Error('Gemini trả về nội dung rỗng')
+  if (!text) throw new Error('Phản hồi rỗng')
   return text
 }
 
@@ -224,7 +272,7 @@ export const onRequest: PagesFn<Env> = async (context) => {
     return new Response(null, { status: 204, headers: corsHeaders() })
   }
   if (request.method !== 'POST') {
-    return json({ error: 'Method not allowed' }, 405)
+    return json({ error: 'Phương thức không được hỗ trợ.' }, 405)
   }
 
   const authHeader = request.headers.get('Authorization') || ''
@@ -232,89 +280,83 @@ export const onRequest: PagesFn<Env> = async (context) => {
   const claims = decodeJwtPayload(token)
   const nowSec = Math.floor(Date.now() / 1000)
   if (!claims?.sub || (claims.exp && claims.exp < nowSec)) {
-    return json({ error: 'Firebase ID token không hợp lệ hoặc hết hạn' }, 401)
+    return json({ error: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại.' }, 401)
   }
   if (env.FIREBASE_PROJECT_ID && claims.aud && claims.aud !== env.FIREBASE_PROJECT_ID) {
-    return json({ error: 'Sai project Firebase ID token' }, 401)
+    return json({ error: 'Xác thực dự án không hợp lệ.' }, 401)
   }
 
-  if (!env.GEMINI_API_KEY?.trim()) {
-    return json({ error: 'Thiếu Secret GEMINI_API_KEY trên Cloudflare Pages' }, 500)
+  const apiKey = env.GEMINI_API_KEY?.trim()
+  if (!apiKey) {
+    return json({ error: 'Chưa cấu hình GEMINI_API_KEY trên máy chủ.' }, 500)
   }
 
   let payload: AnalyzePayload
   try {
     payload = (await request.json()) as AnalyzePayload
   } catch {
-    return json({ error: 'Payload JSON không hợp lệ' }, 400)
+    return json({ error: 'Dữ liệu yêu cầu không hợp lệ.' }, 400)
   }
 
   if (!payload?.prompt?.trim()) {
-    return json({ error: 'Thiếu nội dung yêu cầu phân tích' }, 400)
+    return json({ error: 'Vui lòng nhập yêu cầu phân tích.' }, 400)
   }
 
   let filePart: Record<string, unknown> | null = null
-  if (payload.file?.url) {
-    const fileRes = await fetch(payload.file.url, { cache: 'no-store' })
-    if (!fileRes.ok) {
-      return json(
-        { error: `Không tải được tệp từ Firebase Storage (HTTP ${fileRes.status})` },
-        502
-      )
-    }
-    const mimeType = inferMimeType(payload.file.ext, payload.file.mimeType)
-    const bytes = new Uint8Array(await fileRes.arrayBuffer())
-    const sizeBytes = payload.file.sizeBytes ?? bytes.byteLength
+  let fileNote = ''
 
-    try {
-      if (sizeBytes <= 15 * 1024 * 1024) {
-        filePart = {
-          inline_data: { mime_type: mimeType, data: toBase64(bytes) },
+  if (payload.file?.url) {
+    const mimeType = inferMimeType(payload.file.ext, payload.file.mimeType)
+    const directSupported = isGeminiDirectSupported(payload.file.ext, mimeType)
+
+    if (!directSupported) {
+      fileNote =
+        'Lưu ý: Định dạng tệp này chưa hỗ trợ đọc trực tiếp qua Gemini API; hãy nêu rõ giới hạn này và hỗ trợ theo yêu cầu/tên tệp nếu có.'
+    } else {
+      try {
+        const fileRes = await fetchWithTimeout(payload.file.url, { cache: 'no-store' }, 15000)
+        if (!fileRes.ok) {
+          return json({ error: 'Không tải được tệp từ kho lưu trữ.' }, 502)
         }
-      } else {
-        const uploaded = await uploadToGeminiFilesApi(
-          env.GEMINI_API_KEY.trim(),
-          bytes,
-          mimeType,
-          payload.file.name
-        )
-        filePart = {
-          file_data: { file_uri: uploaded.uri, mime_type: uploaded.mimeType },
+        const bytes = new Uint8Array(await fileRes.arrayBuffer())
+        const sizeBytes = payload.file.sizeBytes ?? bytes.byteLength
+
+        if (sizeBytes <= INLINE_MAX_BYTES) {
+          filePart = {
+            inline_data: { mime_type: mimeType, data: toBase64(bytes) },
+          }
+        } else if (sizeBytes <= FILES_API_MAX_BYTES) {
+          const uploaded = await uploadToGeminiFilesApi(apiKey, bytes, mimeType, payload.file.name)
+          filePart = {
+            file_data: { file_uri: uploaded.uri, mime_type: uploaded.mimeType },
+          }
+        } else {
+          fileNote =
+            'Lưu ý: Tệp vượt giới hạn kích thước xử lý trực tiếp của máy chủ; hãy báo ngắn gọn để người dùng tách/nén tệp.'
         }
+      } catch {
+        fileNote =
+          'Lưu ý: Tạm thời không nạp được nội dung nhị phân của tệp; hãy phản hồi ngắn gọn và gợi ý thử lại.'
       }
-    } catch (fileErr) {
-      return json(
-        { error: `Lỗi nạp tệp lên Gemini: ${(fileErr as Error).message}` },
-        502
-      )
     }
   }
 
   const mode: Mode = payload.mode || 'balanced'
   const candidateModels = GEMINI_MODELS_BY_MODE[mode]
-  const errors: string[] = []
 
   for (const modelName of candidateModels) {
     try {
-      const text = await callGeminiWithModel(
-        env.GEMINI_API_KEY.trim(),
-        modelName,
-        payload,
-        filePart
-      )
+      const text = await callGeminiWithModel(apiKey, modelName, payload, filePart, fileNote)
       return json({
         text,
         provider: 'gemini' as const,
         modelUsed: modelName,
         idempotencyKey: payload.idempotencyKey || '',
       })
-    } catch (err) {
-      errors.push(`${modelName}: ${(err as Error).message}`)
+    } catch {
+      continue
     }
   }
 
-  return json(
-    { error: `Gemini API lỗi: ${errors.join(' | ')}` },
-    502
-  )
+  return json({ error: 'Dịch vụ phân tích đang bận, vui lòng thử lại.' }, 502)
 }
