@@ -143,7 +143,7 @@ const TEXT_EXTS = new Set([
   '.py',
 ])
 
-const TEMP_CACHE_PREFIX = 'sinhhai_storage_temp_v2:'
+const TEMP_CACHE_PREFIX = 'sinhhai_storage_temp_v3:'
 const TEMP_CACHE_TTL_MS = 24 * 60 * 60 * 1000
 
 function getFileExt(name: string): string {
@@ -235,6 +235,12 @@ function clearTempCacheForFile(file: FileItem): void {
   }
 }
 
+function toStrictArrayBufferUint8(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength))
+  copy.set(bytes)
+  return copy
+}
+
 async function fetchBufferWithFallback(
   url: string,
   startByte: number,
@@ -274,13 +280,13 @@ async function fetchBufferWithFallback(
   }
 }
 
-// Giải nén DEFLATE thô bằng DecompressionStream (hỗ trợ DOCX / XLSX / PPTX không cần thư viện ngoài)
 async function inflateRawDeflate(bytes: Uint8Array): Promise<string> {
   if (typeof DecompressionStream === 'undefined') return ''
   try {
     const ds = new DecompressionStream('deflate-raw')
     const writer = ds.writable.getWriter()
-    await writer.write(bytes)
+    const strictBytes = toStrictArrayBufferUint8(bytes)
+    await writer.write(strictBytes)
     await writer.close()
     const buf = await new Response(ds.readable).arrayBuffer()
     return new TextDecoder('utf-8', { fatal: false }).decode(buf)
@@ -303,7 +309,6 @@ function parseXmlText(xml: string): string {
     .trim()
 }
 
-// Đọc nhanh các entry XML bên trong file ZIP của Office (.docx, .xlsx, .pptx)
 async function extractZipOfficeText(buffer: ArrayBuffer): Promise<string> {
   const view = new DataView(buffer)
   const bytes = new Uint8Array(buffer)
@@ -325,14 +330,14 @@ async function extractZipOfficeText(buffer: ArrayBuffer): Promise<string> {
     const dataEnd = dataStart + compSize
     if (dataEnd > view.byteLength) break
 
-    const fileName = new TextDecoder().decode(bytes.slice(nameStart, nameEnd))
+    const fileName = new TextDecoder().decode(bytes.subarray(nameStart, nameEnd))
     const isTargetXml =
       fileName === 'word/document.xml' ||
       fileName === 'xl/sharedStrings.xml' ||
       /^ppt\/slides\/slide\d+\.xml$/i.test(fileName)
 
     if (isTargetXml) {
-      const payload = bytes.slice(dataStart, dataEnd)
+      const payload = bytes.subarray(dataStart, dataEnd)
       let xml = ''
       if (method === 0) {
         xml = new TextDecoder('utf-8', { fatal: false }).decode(payload)
@@ -811,7 +816,7 @@ function StoragePage() {
           if (content) {
             cacheEntry.answers[answerKey] = content
             memoryCacheRef.current[cacheEntry.key] = cacheEntry
-            writeTempCache(entryOrSave(cacheEntry))
+            writeTempCache(cacheEntry)
             return { text: content, fromCache: false }
           }
         }
@@ -825,10 +830,6 @@ function StoragePage() {
     }
 
     throw new Error(lastErrorMessage)
-  }
-
-  function entryOrSave(entry: TempDocCacheEntry): TempDocCacheEntry {
-    return entry
   }
 
   const executeDocumentAnalysis = async (
