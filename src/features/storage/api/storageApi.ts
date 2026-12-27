@@ -15,7 +15,6 @@ import {
   getDocs,
   query,
   where,
-  orderBy,
   limit,
   serverTimestamp,
 } from 'firebase/firestore'
@@ -57,6 +56,12 @@ export function formatBytes(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB']
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`
+}
+
+function toAsciiIdempotencyKey(raw: string): string {
+  const asciiOnly = raw.replace(/[^\x20-\x7E]/g, '').trim()
+  if (asciiOnly.length > 0) return asciiOnly.slice(0, 128)
+  return `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
 export async function listUserStorageFiles(
@@ -122,16 +127,17 @@ export async function analyzeStorageFileViaBackend(params: {
   const user = auth.currentUser
   if (!user) throw new Error('Chưa đăng nhập')
   const idToken = await user.getIdToken()
+  const safeKey = toAsciiIdempotencyKey(params.idempotencyKey)
 
   const res = await fetch('/api/storage/analyze', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${idToken}`,
-      'X-Idempotency-Key': params.idempotencyKey,
+      'X-Idempotency-Key': safeKey,
     },
     body: JSON.stringify({
-      idempotencyKey: params.idempotencyKey,
+      idempotencyKey: safeKey,
       mode: params.mode,
       prompt: params.prompt,
       forceRefresh: params.forceRefresh,
@@ -148,9 +154,21 @@ export async function analyzeStorageFileViaBackend(params: {
     }),
   })
 
-  const data = await res.json()
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
-  return data
+  const rawText = await res.text()
+  let data: Record<string, unknown> = {}
+  try {
+    data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {}
+  } catch {
+    throw new Error(
+      `API không trả JSON (HTTP ${res.status}). Kiểm tra route Cloudflare Pages Functions /api/storage/analyze.`
+    )
+  }
+
+  if (!res.ok) {
+    throw new Error(String(data?.error || `HTTP ${res.status}`))
+  }
+
+  return data as { text: string; provider: 'gemini' | 'openrouter'; modelUsed: string }
 }
 
 // Lưu nháp/chỉnh sửa vào Firestore (để user sửa nhiều lần không tốn file rác)
@@ -167,14 +185,12 @@ export async function loadStorageDraftNotes(
   filePath: string
 ): Promise<StorageDraftNote[]> {
   const colRef = collection(db, 'users', uid, 'storage_notes')
-  const q = query(
-    colRef,
-    where('filePath', '==', filePath),
-    orderBy('updatedAt', 'desc'),
-    limit(20)
-  )
+  const q = query(colRef, where('filePath', '==', filePath), limit(40))
   const snap = await getDocs(q)
-  return snap.docs.map((d) => d.data() as StorageDraftNote)
+  return snap.docs
+    .map((d) => d.data() as StorageDraftNote)
+    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+    .slice(0, 20)
 }
 
 // Xuất bản bản đã sửa thành file mới trong Firebase Storage
