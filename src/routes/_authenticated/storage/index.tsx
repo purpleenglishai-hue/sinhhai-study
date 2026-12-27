@@ -81,14 +81,13 @@ function StoragePage() {
       </Header>
 
       <Main className='flex min-w-0 flex-1 flex-col gap-6 p-4 sm:p-6'>
-        {/* Toolbar */}
         <div className='flex flex-col justify-between gap-4 sm:flex-row sm:items-center'>
           <div className='min-w-0'>
             <h1 className='text-xl font-bold tracking-tight sm:text-2xl'>
               Thư viện & Kho tài liệu AI
             </h1>
             <p className='text-xs text-muted-foreground sm:text-sm'>
-              Kho lưu trữ {vm.storageQuotaGb} GB · Đồng bộ credit toàn trang & lưu bản sửa
+              Kho lưu trữ {vm.storageQuotaGb} GB · Gemini API Paid · Đồng bộ credit & lưu bản sửa
             </p>
           </div>
 
@@ -103,6 +102,7 @@ function StoragePage() {
               type='button'
               variant='outline'
               onClick={() => vm.navigate({ to: '/pricing' as never })}
+              className='border-purple-600/40 text-purple-700 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:text-purple-300'
             >
               <HardDrive className='mr-1.5 size-4' />
               Nâng Cấp Dung Lượng
@@ -111,6 +111,7 @@ function StoragePage() {
               type='button'
               disabled={vm.uploading}
               onClick={() => fileInputRef.current?.click()}
+              className='bg-purple-600 text-white hover:bg-purple-700'
             >
               {vm.uploading ? (
                 <Loader2 className='mr-1.5 size-4 animate-spin' />
@@ -123,11 +124,12 @@ function StoragePage() {
         </div>
 
         {vm.quotaNotice && (
-          <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm'>
+          <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border border-purple-500/40 bg-purple-600/10 p-3 text-sm'>
             <span>{vm.quotaNotice.message}</span>
             {vm.quotaNotice.suggestAddon && (
               <Button
                 size='sm'
+                className='bg-purple-600 text-white hover:bg-purple-700'
                 onClick={() => vm.navigate({ to: '/pricing' as never })}
               >
                 Mở gói cước
@@ -136,9 +138,7 @@ function StoragePage() {
           </div>
         )}
 
-        {/* Workspace 2 cột */}
         <div className='grid min-h-[560px] grid-cols-1 gap-6 lg:grid-cols-12'>
-          {/* Cột trái: Thư viện file */}
           <section className='flex flex-col rounded-xl border bg-card p-4 lg:col-span-5'>
             <div className='mb-3 flex items-center justify-between'>
               <h2 className='text-sm font-semibold'>
@@ -148,8 +148,12 @@ function StoragePage() {
                 <Button
                   type='button'
                   size='icon'
-                  variant={vm.viewMode === 'grid' ? 'secondary' : 'ghost'}
-                  className='size-8'
+                  variant='ghost'
+                  className={`size-8 ${
+                    vm.viewMode === 'grid'
+                      ? 'bg-purple-600 text-white hover:bg-purple-700 hover:text-white'
+                      : 'text-purple-700 hover:bg-purple-600/10'
+                  }`}
                   onClick={() => vm.setViewMode('grid')}
                 >
                   <LayoutGrid className='size-4' />
@@ -157,8 +161,12 @@ function StoragePage() {
                 <Button
                   type='button'
                   size='icon'
-                  variant={vm.viewMode === 'list' ? 'secondary' : 'ghost'}
-                  className='size-8'
+                  variant='ghost'
+                  className={`size-8 ${
+                    vm.viewMode === 'list'
+                      ? 'bg-purple-600 text-white hover:bg-purple-700 hover:text-white'
+                      : 'text-purple-700 hover:bg-purple-600/10'
+                  }`}
                   onClick={() => vm.setViewMode('list')}
                 >
                   <List className='size-4' />
@@ -186,8 +194,8 @@ function StoragePage() {
                       onClick={() => vm.handleSelectFile(file)}
                       className={`group cursor-pointer rounded-lg border p-2.5 transition ${
                         active
-                          ? 'border-primary bg-primary/5 ring-1 ring-primary'
-                          : 'hover:bg-muted/50'
+                          ? 'border-purple-600 bg-purple-600/10 ring-1 ring-purple-600'
+                          : 'hover:border-purple-500/40 hover:bg-purple-600/5'
                       }`}
                     >
                       <div className='mb-2 flex h-24 items-center justify-center overflow-hidden rounded bg-muted'>
@@ -198,9 +206,9 @@ function StoragePage() {
                             className='h-full w-full object-cover'
                           />
                         ) : file.isAudioOrVideo ? (
-                          <Film className='size-8 text-muted-foreground' />
+                          <Film className='size-8 text-purple-600' />
                         ) : (
-                          <FileText className='size-8 text-primary' />
+                          <FileText className='size-8 text-purple-600' />
                         )}
                       </div>
                       <div className='flex items-start justify-between gap-1'>
@@ -229,22 +237,29 @@ function StoragePage() {
             )}
           </section>
 
-          {/* Cột phải: Trợ lý AI đọc tài liệu */}
           <section className='flex flex-col rounded-xl border bg-card p-4 lg:col-span-7'>
             <div className='mb-3 flex flex-wrap items-center justify-between gap-2 border-b pb-3'>
               <div className='flex flex-wrap items-center gap-1.5'>
                 <span className='mr-1 text-xs text-muted-foreground'>Chế độ AI:</span>
-                {MODE_LABELS.map((m) => (
-                  <Button
-                    key={m.id}
-                    type='button'
-                    size='sm'
-                    variant={vm.mode === m.id ? 'default' : 'outline'}
-                    onClick={() => vm.setMode(m.id)}
-                  >
-                    {m.label}
-                  </Button>
-                ))}
+                {MODE_LABELS.map((m) => {
+                  const isSelected = vm.mode === m.id
+                  return (
+                    <Button
+                      key={m.id}
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      onClick={() => vm.setMode(m.id)}
+                      className={
+                        isSelected
+                          ? 'border-purple-600 bg-purple-600 text-white hover:bg-purple-700 hover:text-white'
+                          : 'border-purple-600/35 text-purple-700 hover:border-purple-600 hover:bg-purple-600/10 dark:text-purple-300'
+                      }
+                    >
+                      {m.label}
+                    </Button>
+                  )
+                })}
               </div>
 
               {vm.selectedFile && (
@@ -262,6 +277,7 @@ function StoragePage() {
                         true
                       )
                     }
+                    className='border-purple-600/40 text-purple-700 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:text-purple-300'
                   >
                     <RotateCcw className='mr-1 size-3.5' />
                     Làm mới cache
@@ -270,7 +286,7 @@ function StoragePage() {
                     href={vm.selectedFile.url}
                     target='_blank'
                     rel='noreferrer'
-                    className='inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-muted'
+                    className='inline-flex h-8 items-center gap-1 rounded-md border border-purple-600/40 px-2.5 text-xs text-purple-700 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:text-purple-300'
                   >
                     <ExternalLink className='size-3.5' />
                     Mở gốc
@@ -279,7 +295,6 @@ function StoragePage() {
               )}
             </div>
 
-            {/* Lịch sử phân tích */}
             <div className='flex-1 space-y-3 overflow-y-auto pr-1'>
               {!vm.selectedFile ? (
                 <div className='flex h-72 items-center justify-center text-sm text-muted-foreground'>
@@ -292,7 +307,7 @@ function StoragePage() {
                       key={msg.id}
                       className={`rounded-lg border p-3 text-sm whitespace-pre-wrap ${
                         msg.role === 'user'
-                          ? 'ml-8 bg-primary/10'
+                          ? 'ml-8 border-purple-600/30 bg-purple-600/10'
                           : 'mr-4 bg-muted/40'
                       }`}
                     >
@@ -304,7 +319,7 @@ function StoragePage() {
                           <div className='flex items-center gap-1'>
                             <button
                               type='button'
-                              className='inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-background'
+                              className='inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-purple-700 hover:bg-purple-600/10 dark:text-purple-300'
                               onClick={() => handleCopy(msg.id, msg.text)}
                             >
                               {copiedId === msg.id ? (
@@ -316,7 +331,7 @@ function StoragePage() {
                             </button>
                             <button
                               type='button'
-                              className='inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-background'
+                              className='inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-purple-700 hover:bg-purple-600/10 dark:text-purple-300'
                               onClick={() => handleOpenEditor(msg)}
                             >
                               <Pencil className='size-3' />
@@ -330,16 +345,15 @@ function StoragePage() {
                   ))}
 
                   {vm.analyzing && (
-                    <div className='flex items-center gap-2 text-sm text-muted-foreground'>
+                    <div className='flex items-center gap-2 text-sm text-purple-700 dark:text-purple-300'>
                       <Loader2 className='size-4 animate-spin' />
-                      Đang phân tích tài liệu qua backend...
+                      Đang phân tích tài liệu qua Gemini API...
                     </div>
                   )}
                 </>
               )}
             </div>
 
-            {/* Ô nhập câu hỏi */}
             <form onSubmit={handleSend} className='mt-3 flex gap-2 border-t pt-3'>
               <input
                 type='text'
@@ -347,11 +361,12 @@ function StoragePage() {
                 onChange={(e) => setPrompt(e.target.value)}
                 disabled={!vm.selectedFile || vm.analyzing}
                 placeholder='Nhập câu hỏi hoặc yêu cầu xử lý tệp này...'
-                className='h-10 flex-1 rounded-md border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary'
+                className='h-10 flex-1 rounded-md border bg-background px-3 text-sm outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-600/30'
               />
               <Button
                 type='submit'
                 disabled={!vm.selectedFile || vm.analyzing || !prompt.trim()}
+                className='bg-purple-600 text-white hover:bg-purple-700'
               >
                 <Send className='mr-1.5 size-4' />
                 Gửi
@@ -360,7 +375,6 @@ function StoragePage() {
           </section>
         </div>
 
-        {/* Modal sửa bản nháp & xuất bản vào Kho */}
         {vm.editingNote && (
           <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4'>
             <div className='flex w-full max-w-2xl flex-col gap-3 rounded-xl border bg-background p-4 shadow-xl'>
@@ -380,13 +394,14 @@ function StoragePage() {
                 rows={12}
                 value={draftText}
                 onChange={(e) => setDraftText(e.target.value)}
-                className='w-full rounded-md border bg-background p-3 text-sm outline-none focus:ring-2 focus:ring-primary'
+                className='w-full rounded-md border bg-background p-3 text-sm outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-600/30'
               />
               <div className='flex flex-wrap justify-end gap-2'>
                 <Button
                   type='button'
                   variant='outline'
                   onClick={() => vm.saveEditedDraft(draftText)}
+                  className='border-purple-600/40 text-purple-700 hover:bg-purple-600/10 dark:text-purple-300'
                 >
                   <Save className='mr-1.5 size-4' />
                   Lưu nháp (Firestore)
@@ -394,6 +409,7 @@ function StoragePage() {
                 <Button
                   type='button'
                   onClick={() => vm.saveEditedAsStorageFile(draftText)}
+                  className='bg-purple-600 text-white hover:bg-purple-700'
                 >
                   <ImageIcon className='mr-1.5 size-4' />
                   Xuất bản file mới vào Kho
