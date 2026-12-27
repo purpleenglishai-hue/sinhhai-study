@@ -1,8 +1,20 @@
+interface KvLike {
+  get(key: string): Promise<string | null>
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
+}
+
+interface PagesContext<E> {
+  request: Request
+  env: E
+}
+
+type PagesFn<E> = (context: PagesContext<E>) => Promise<Response>
+
 export interface Env {
   GEMINI_API_KEY: string
   OPENROUTER_API_KEY?: string
   FIREBASE_PROJECT_ID?: string
-  IDEMPOTENCY_KV?: KVNamespace // tuỳ chọn: gắn KV nếu có
+  IDEMPOTENCY_KV?: KvLike
 }
 
 type Mode = 'economy' | 'balanced' | 'deep'
@@ -56,8 +68,7 @@ function decodeJwtPayload(token: string): { sub?: string; aud?: string; exp?: nu
     if (parts.length !== 3) return null
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
     const pad = base64.length % 4 ? '='.repeat(4 - (base64.length % 4)) : ''
-    const raw = atob(base64 + pad)
-    return JSON.parse(raw)
+    return JSON.parse(atob(base64 + pad))
   } catch {
     return null
   }
@@ -87,6 +98,12 @@ function inferMimeType(ext: string, fallback?: string): string {
     '.json': 'application/json',
   }
   return map[ext.toLowerCase()] || 'application/octet-stream'
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy.buffer
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -129,7 +146,7 @@ async function uploadToGeminiFilesApi(
       'X-Goog-Upload-Offset': '0',
       'Content-Type': mimeType,
     },
-    body: bytes,
+    body: toArrayBuffer(bytes),
   })
   if (!uploadRes.ok) throw new Error(`Gemini Files upload failed: ${await uploadRes.text()}`)
   const uploaded = (await uploadRes.json()) as { file?: { uri?: string; mimeType?: string } }
@@ -235,7 +252,7 @@ async function callOpenRouterFallback(
   return data?.choices?.[0]?.message?.content?.trim() || ''
 }
 
-export const onRequest: PagesFunction<Env> = async (context) => {
+export const onRequest: PagesFn<Env> = async (context) => {
   const { request, env } = context
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() })
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405)
@@ -257,9 +274,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   const idemKey = payload.idempotencyKey || request.headers.get('X-Idempotency-Key') || ''
   if (env.IDEMPOTENCY_KV && idemKey && !payload.forceRefresh) {
     const cached = await env.IDEMPOTENCY_KV.get(`idem:${claims.sub}:${idemKey}`)
-    if (cached) {
-      return json({ ...JSON.parse(cached), deduplicated: true })
-    }
+    if (cached) return json({ ...JSON.parse(cached), deduplicated: true })
   }
 
   const mode: Mode = payload.mode || 'balanced'
@@ -270,7 +285,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     const text = await callGemini(env.GEMINI_API_KEY, geminiModel, payload)
     const result = { text, provider: 'gemini' as const, modelUsed: geminiModel, idempotencyKey: idemKey }
     if (env.IDEMPOTENCY_KV && idemKey) {
-      await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), { expirationTtl: 600 })
+      await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), {
+        expirationTtl: 600,
+      })
     }
     return json(result)
   } catch (geminiErr) {
@@ -278,14 +295,23 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       try {
         const orModel = OPENROUTER_MODELS[mode]
         const text = await callOpenRouterFallback(env.OPENROUTER_API_KEY, orModel, payload)
-        const result = { text, provider: 'openrouter' as const, modelUsed: orModel, idempotencyKey: idemKey }
+        const result = {
+          text,
+          provider: 'openrouter' as const,
+          modelUsed: orModel,
+          idempotencyKey: idemKey,
+        }
         if (env.IDEMPOTENCY_KV && idemKey) {
-          await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), { expirationTtl: 600 })
+          await env.IDEMPOTENCY_KV.put(`idem:${claims.sub}:${idemKey}`, JSON.stringify(result), {
+            expirationTtl: 600,
+          })
         }
         return json(result)
       } catch (orErr) {
         return json(
-          { error: `Gemini lỗi: ${(geminiErr as Error).message} | OpenRouter lỗi: ${(orErr as Error).message}` },
+          {
+            error: `Gemini lỗi: ${(geminiErr as Error).message} | OpenRouter lỗi: ${(orErr as Error).message}`,
+          },
           502
         )
       }
