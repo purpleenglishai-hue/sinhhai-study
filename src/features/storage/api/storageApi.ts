@@ -1,0 +1,192 @@
+import { auth, db, storage } from '@/firebase'
+import {
+  ref,
+  uploadBytesResumable,
+  uploadBytes,
+  getDownloadURL,
+  getMetadata,
+  listAll,
+  deleteObject,
+} from 'firebase/storage'
+import {
+  collection,
+  doc,
+  setDoc,
+  getDocs,
+  query,
+  where,
+  orderBy,
+  limit,
+  serverTimestamp,
+} from 'firebase/firestore'
+import type { AiModelModeId } from '@/features/billing/data/plans'
+
+export interface StorageFileItem {
+  name: string
+  url: string
+  size: string
+  sizeBytes?: number
+  fullPath: string
+  isImage: boolean
+  isAudioOrVideo: boolean
+  ext: string
+}
+
+export interface StorageDraftNote {
+  id: string
+  userId: string
+  filePath: string
+  fileName: string
+  content: string
+  modeUsed: AiModelModeId
+  modelUsed: string
+  provider: 'gemini' | 'openrouter'
+  updatedAt: number
+}
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.jfif', '.gif'])
+const MEDIA_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.mp4', '.mov', '.webm'])
+
+export function getFileExt(name: string): string {
+  const idx = name.lastIndexOf('.')
+  return idx >= 0 ? name.slice(idx).toLowerCase() : ''
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`
+}
+
+export async function listUserStorageFiles(
+  uid: string,
+  quotaGbLabel: number
+): Promise<StorageFileItem[]> {
+  const listRef = ref(storage, `documents/${uid}/`)
+  const res = await listAll(listRef)
+  return Promise.all(
+    res.items.map(async (itemRef) => {
+      const [url, meta] = await Promise.all([
+        getDownloadURL(itemRef),
+        getMetadata(itemRef).catch(() => null),
+      ])
+      const originalName = itemRef.name.includes('_')
+        ? itemRef.name.substring(itemRef.name.indexOf('_') + 1)
+        : itemRef.name
+      const ext = getFileExt(originalName)
+      const sizeBytes = meta?.size ? Number(meta.size) : undefined
+      return {
+        name: originalName,
+        url,
+        size: sizeBytes ? formatBytes(sizeBytes) : `Hạn mức ${quotaGbLabel} GB`,
+        sizeBytes,
+        fullPath: itemRef.fullPath,
+        isImage: IMAGE_EXTS.has(ext),
+        isAudioOrVideo: MEDIA_EXTS.has(ext),
+        ext,
+      }
+    })
+  )
+}
+
+export function uploadUserStorageFile(
+  uid: string,
+  file: File,
+  onProgress: (pct: number) => void
+): Promise<void> {
+  const storageRef = ref(storage, `documents/${uid}/${Date.now()}_${file.name}`)
+  const task = uploadBytesResumable(storageRef, file)
+  return new Promise((resolve, reject) => {
+    task.on(
+      'state_changed',
+      (snap) => onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
+      (err) => reject(err),
+      () => resolve()
+    )
+  })
+}
+
+export async function deleteUserStorageFile(fullPath: string): Promise<void> {
+  await deleteObject(ref(storage, fullPath))
+}
+
+export async function analyzeStorageFileViaBackend(params: {
+  idempotencyKey: string
+  mode: AiModelModeId
+  prompt: string
+  forceRefresh?: boolean
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>
+  file?: StorageFileItem
+}): Promise<{ text: string; provider: 'gemini' | 'openrouter'; modelUsed: string }> {
+  const user = auth.currentUser
+  if (!user) throw new Error('Chưa đăng nhập')
+  const idToken = await user.getIdToken()
+
+  const res = await fetch('/api/storage/analyze', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      'X-Idempotency-Key': params.idempotencyKey,
+    },
+    body: JSON.stringify({
+      idempotencyKey: params.idempotencyKey,
+      mode: params.mode,
+      prompt: params.prompt,
+      forceRefresh: params.forceRefresh,
+      history: params.history,
+      file: params.file
+        ? {
+            name: params.file.name,
+            fullPath: params.file.fullPath,
+            url: params.file.url,
+            ext: params.file.ext,
+            sizeBytes: params.file.sizeBytes,
+          }
+        : undefined,
+    }),
+  })
+
+  const data = await res.json()
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+  return data
+}
+
+// Lưu nháp/chỉnh sửa vào Firestore (để user sửa nhiều lần không tốn file rác)
+export async function saveStorageDraftNote(note: StorageDraftNote): Promise<void> {
+  await setDoc(
+    doc(db, 'users', note.userId, 'storage_notes', note.id),
+    { ...note, serverUpdatedAt: serverTimestamp() },
+    { merge: true }
+  )
+}
+
+export async function loadStorageDraftNotes(
+  uid: string,
+  filePath: string
+): Promise<StorageDraftNote[]> {
+  const colRef = collection(db, 'users', uid, 'storage_notes')
+  const q = query(
+    colRef,
+    where('filePath', '==', filePath),
+    orderBy('updatedAt', 'desc'),
+    limit(20)
+  )
+  const snap = await getDocs(q)
+  return snap.docs.map((d) => d.data() as StorageDraftNote)
+}
+
+// Xuất bản bản đã sửa thành file mới trong Firebase Storage
+export async function exportNoteToStorage(
+  uid: string,
+  sourceFileName: string,
+  content: string,
+  suffix = 'da-sua-AI'
+): Promise<string> {
+  const baseName = sourceFileName.replace(/\.[^/.]+$/, '')
+  const fileName = `${baseName}-${suffix}.md`
+  const storageRef = ref(storage, `documents/${uid}/${Date.now()}_${fileName}`)
+  await uploadBytes(storageRef, new Blob([content], { type: 'text/markdown;charset=utf-8' }))
+  return fileName
+}
