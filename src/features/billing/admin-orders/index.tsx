@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import {
+  Bell,
   CheckCircle2,
   Clock,
   Download,
@@ -15,22 +16,10 @@ import {
   collection,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
 } from 'firebase/firestore'
-import {
-  AlignmentType,
-  BorderStyle,
-  Document,
-  HeadingLevel,
-  Packer,
-  Paragraph,
-  Table,
-  TableCell,
-  TableRow,
-  TextRun,
-  WidthType,
-} from 'docx'
 import { toast } from 'sonner'
 import { auth, db } from '@/firebase'
 import { Button } from '@/components/ui/button'
@@ -89,6 +78,15 @@ function formatDateTime(value: AdminOrderRow['createdAt']): string {
   return '—'
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 export function AdminOrdersPage() {
   const navigate = useNavigate()
   const [currentUser, setCurrentUser] = useState<User | null | undefined>(
@@ -101,7 +99,9 @@ export function AdminOrdersPage() {
     'all'
   )
   const [approvingCode, setApprovingCode] = useState<string | null>(null)
-  const [exportingDocx, setExportingDocx] = useState(false)
+  const [exportingDoc, setExportingDoc] = useState(false)
+  const knownOrderCodesRef = useRef<Set<string>>(new Set())
+  const isFirstSnapshotRef = useRef(true)
 
   const isAdmin = useMemo(() => {
     const email = (currentUser?.email || '').toLowerCase()
@@ -127,6 +127,7 @@ export function AdminOrdersPage() {
         ...(d.data() as Omit<AdminOrderRow, 'orderCode'>),
       }))
       setOrders(rows)
+      knownOrderCodesRef.current = new Set(rows.map((r) => r.orderCode))
     } catch (error: any) {
       console.error('Lỗi tải danh sách đơn:', error)
       toast.error(
@@ -138,13 +139,57 @@ export function AdminOrdersPage() {
     }
   }
 
+  // Lắng nghe real-time đơn mới và đẩy thông báo ngay cho Admin
   useEffect(() => {
     if (currentUser === undefined) return
     if (!isAdmin) {
       setLoading(false)
       return
     }
-    loadOrders()
+
+    setLoading(true)
+    isFirstSnapshotRef.current = true
+    const q = query(
+      collection(db, 'orders'),
+      orderBy('createdAt', 'desc'),
+      limit(200)
+    )
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snap) => {
+        const rows: AdminOrderRow[] = snap.docs.map((d) => ({
+          orderCode: d.id,
+          ...(d.data() as Omit<AdminOrderRow, 'orderCode'>),
+        }))
+
+        if (!isFirstSnapshotRef.current) {
+          rows.forEach((row) => {
+            if (!knownOrderCodesRef.current.has(row.orderCode)) {
+              toast.info(
+                `Đơn đăng ký mới: ${row.orderCode} (${row.customerEmail || row.customerName || 'Khách'}) — ${formatVnd(row.totalAmountVnd)}`
+              )
+            }
+          })
+        } else {
+          isFirstSnapshotRef.current = false
+        }
+
+        knownOrderCodesRef.current = new Set(rows.map((r) => r.orderCode))
+        setOrders(rows)
+        setLoading(false)
+      },
+      (error) => {
+        console.error('Lỗi lắng nghe đơn hàng real-time:', error)
+        toast.error(
+          error?.message ||
+            'Không thể theo dõi đơn hàng real-time (kiểm tra quyền đọc Firestore).'
+        )
+        setLoading(false)
+      }
+    )
+
+    return () => unsubscribe()
   }, [currentUser, isAdmin])
 
   const filteredOrders = useMemo(() => {
@@ -214,7 +259,6 @@ export function AdminOrdersPage() {
         throw new Error(data?.error || 'Backend duyệt đơn chưa được cấu hình.')
       }
       toast.success(`Đã duyệt và kích hoạt đơn ${order.orderCode}`)
-      await loadOrders()
     } catch (error: any) {
       toast.error(error?.message || 'Không thể duyệt đơn lúc này.')
     } finally {
@@ -222,123 +266,89 @@ export function AdminOrdersPage() {
     }
   }
 
-  const handleExportWord = async () => {
+  // Xuất file Word (.doc) chuẩn HTML mở trực tiếp bằng Microsoft Word — không cần cài gói docx
+  const handleExportWord = () => {
     if (filteredOrders.length === 0) {
       toast.info('Không có dữ liệu đơn hàng để xuất Word.')
       return
     }
-    setExportingDocx(true)
+    setExportingDoc(true)
     try {
-      const headerCells = [
-        'Mã đơn',
-        'Ngày đăng ký',
-        'Khách hàng / Email',
-        'Gói & Chu kỳ',
-        'Số tiền',
-        'Nội dung CK',
-        'Trạng thái',
-      ].map(
-        (text) =>
-          new TableCell({
-            children: [
-              new Paragraph({
-                children: [new TextRun({ text, bold: true, size: 18 })],
-              }),
-            ],
-          })
-      )
+      const rowsHtml = filteredOrders
+        .map((o) => {
+          const isDone = o.status === 'activated' || o.status === 'paid'
+          const months = o.billingCycle === 'yearly' ? '12 tháng' : '1 tháng'
+          const planLabel = `${o.planName}${o.addonName ? ` + ${o.addonName}` : ''} (${months})`
+          return `
+            <tr>
+              <td>${escapeHtml(o.orderCode)}</td>
+              <td>${escapeHtml(formatDateTime(o.createdAt))}</td>
+              <td>${escapeHtml(o.customerName || '—')}<br/>${escapeHtml(o.customerEmail || '—')}${o.customerPhone ? `<br/>${escapeHtml(o.customerPhone)}` : ''}</td>
+              <td>${escapeHtml(planLabel)}</td>
+              <td style="text-align:right;font-weight:bold;">${escapeHtml(formatVnd(o.totalAmountVnd))}</td>
+              <td>${escapeHtml(o.transferNote || '—')}</td>
+              <td>${isDone ? 'Đã kích hoạt' : 'Chờ duyệt'}</td>
+            </tr>`
+        })
+        .join('')
 
-      const dataRows = filteredOrders.map(
-        (o) =>
-          new TableRow({
-            children: [
-              o.orderCode,
-              formatDateTime(o.createdAt),
-              `${o.customerName || '—'} (${o.customerEmail || '—'})`,
-              `${o.planName}${o.addonName ? ` + ${o.addonName}` : ''} (${o.billingCycle === 'yearly' ? '12 tháng' : '1 tháng'})`,
-              formatVnd(o.totalAmountVnd),
-              o.transferNote || '—',
-              o.status === 'activated' || o.status === 'paid'
-                ? 'Đã kích hoạt'
-                : 'Chờ duyệt',
-            ].map(
-              (val) =>
-                new TableCell({
-                  children: [
-                    new Paragraph({
-                      children: [new TextRun({ text: val, size: 17 })],
-                    }),
-                  ],
-                })
-            ),
-          })
-      )
+      const htmlDoc = `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+  <meta charset="utf-8" />
+  <title>Báo cáo kế toán đơn hàng sinhHAI</title>
+  <style>
+    body { font-family: Arial, sans-serif; font-size: 11pt; color: #111; }
+    h1 { text-align: center; font-size: 15pt; color: #5b21b6; margin-bottom: 6px; }
+    .meta { font-size: 10pt; margin-bottom: 12px; line-height: 1.5; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { border: 1px solid #333; padding: 6px 8px; vertical-align: top; font-size: 9.5pt; }
+    th { background-color: #f3e8ff; text-align: left; }
+  </style>
+</head>
+<body>
+  <h1>BÁO CÁO KẾ TOÁN &amp; DUYỆT ĐƠN ĐĂNG KÝ SINHHAI</h1>
+  <div class="meta">
+    <div><strong>Ngày xuất:</strong> ${escapeHtml(new Date().toLocaleString('vi-VN'))} | <strong>Người lập:</strong> ${escapeHtml(currentUser?.email || '')}</div>
+    <div><strong>Tổng đơn:</strong> ${summary.totalOrders} | <strong>Đã kích hoạt:</strong> ${summary.activatedCount} | <strong>Chờ duyệt:</strong> ${summary.pendingCount} | <strong>Tổng tháng cấp:</strong> ${summary.totalMonths} tháng</div>
+    <div><strong>Doanh thu đã xác nhận:</strong> ${escapeHtml(formatVnd(summary.confirmedRevenue))} | <strong>Tổng giá trị đơn lọc:</strong> ${escapeHtml(formatVnd(summary.grossRevenue))}</div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Mã đơn</th>
+        <th>Ngày đăng ký</th>
+        <th>Khách hàng / Email</th>
+        <th>Gói &amp; Chu kỳ</th>
+        <th>Số tiền</th>
+        <th>Nội dung CK</th>
+        <th>Trạng thái</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+</body>
+</html>`
 
-      const docFile = new Document({
-        sections: [
-          {
-            children: [
-              new Paragraph({
-                text: 'BÁO CÁO KẾ TOÁN & DUYỆT ĐƠN ĐĂNG KÝ SINHHAI',
-                heading: HeadingLevel.HEADING_1,
-                alignment: AlignmentType.CENTER,
-              }),
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: `Ngày xuất: ${new Date().toLocaleString('vi-VN')} | Người lập: ${currentUser?.email || ''}`,
-                    size: 20,
-                  }),
-                ],
-              }),
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: `Tổng đơn: ${summary.totalOrders} | Đã kích hoạt: ${summary.activatedCount} | Chờ duyệt: ${summary.pendingCount} | Tổng tháng cấp: ${summary.totalMonths} tháng`,
-                    bold: true,
-                    size: 20,
-                  }),
-                ],
-              }),
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: `Doanh thu đã xác nhận: ${formatVnd(summary.confirmedRevenue)} | Tổng giá trị đơn lọc: ${formatVnd(summary.grossRevenue)}`,
-                    bold: true,
-                    size: 20,
-                  }),
-                ],
-              }),
-              new Table({
-                width: { size: 100, type: WidthType.PERCENTAGE },
-                borders: {
-                  top: { style: BorderStyle.SINGLE, size: 1 },
-                  bottom: { style: BorderStyle.SINGLE, size: 1 },
-                  left: { style: BorderStyle.SINGLE, size: 1 },
-                  right: { style: BorderStyle.SINGLE, size: 1 },
-                  insideHorizontal: { style: BorderStyle.SINGLE, size: 1 },
-                  insideVertical: { style: BorderStyle.SINGLE, size: 1 },
-                },
-                rows: [new TableRow({ children: headerCells }), ...dataRows],
-              }),
-            ],
-          },
-        ],
+      const blob = new Blob(['\ufeff', htmlDoc], {
+        type: 'application/msword;charset=utf-8',
       })
-
-      const blob = await Packer.toBlob(docFile)
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       const stamp = new Date().toISOString().slice(0, 10)
       a.href = url
-      a.download = `sinhhai-ke-toan-don-hang-${stamp}.docx`
+      a.download = `sinhhai-ke-toan-don-hang-${stamp}.doc`
       a.click()
       URL.revokeObjectURL(url)
-      toast.success('Đã xuất file Word kế toán.')
+      toast.success('Đã xuất file Word kế toán (.doc).')
     } catch (error: any) {
       toast.error(error?.message || 'Không thể xuất file Word.')
     } finally {
-      setExportingDocx(false)
+      setExportingDoc(false)
     }
   }
 
@@ -381,9 +391,17 @@ export function AdminOrdersPage() {
       <div className='mx-auto max-w-7xl space-y-6'>
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <div>
-            <h1 className='text-2xl font-bold tracking-tight'>
-              Duyệt đơn & Sổ kế toán{' '}
-              <span className='text-purple-600'>sinhHAI</span>
+            <h1 className='flex items-center gap-2 text-2xl font-bold tracking-tight'>
+              <span>
+                Duyệt đơn & Sổ kế toán{' '}
+                <span className='text-purple-600'>sinhHAI</span>
+              </span>
+              {summary.pendingCount > 0 && (
+                <Badge className='gap-1 bg-purple-600 text-white'>
+                  <Bell className='size-3' />
+                  {summary.pendingCount} đơn chờ
+                </Badge>
+              )}
             </h1>
             <p className='text-sm text-muted-foreground'>
               Đối chiếu biến động từ email MB Bank ({ADMIN_EMAILS[0]}), xét duyệt kích hoạt và xuất báo cáo Word.
@@ -404,15 +422,15 @@ export function AdminOrdersPage() {
               variant='outline'
               size='sm'
               onClick={handleExportWord}
-              disabled={exportingDocx}
+              disabled={exportingDoc}
               className='gap-1.5 border-purple-600/40 hover:bg-purple-600 hover:text-white'
             >
-              {exportingDocx ? (
+              {exportingDoc ? (
                 <Loader2 className='size-4 animate-spin' />
               ) : (
                 <Download className='size-4' />
               )}
-              <span>Lưu file Word (.docx)</span>
+              <span>Lưu file Word (.doc)</span>
             </Button>
           </div>
         </div>
