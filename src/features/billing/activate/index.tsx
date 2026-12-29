@@ -1,22 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  Clock,
   Database,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import { onAuthStateChanged, type User } from 'firebase/auth'
-import {
-  doc,
-  getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore'
+import { doc, getDoc, onSnapshot } from 'firebase/firestore'
 import { toast } from 'sonner'
 import { auth, db } from '@/firebase'
 import { Button } from '@/components/ui/button'
@@ -35,6 +31,12 @@ import { formatVnd } from '../data/plans'
 const UNIFIED_BUTTON_CLASS =
   'gap-2 border-purple-600/40 bg-background text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:border-purple-400/40 dark:hover:border-purple-500 dark:hover:bg-purple-600 dark:hover:text-white'
 
+type OrderStatus =
+  | 'awaiting_webhook'
+  | 'pending_activation'
+  | 'paid'
+  | 'activated'
+
 interface OrderRecord {
   orderCode: string
   uid: string
@@ -51,7 +53,9 @@ interface OrderRecord {
   totalCreditsMonthly: number
   paymentMethod?: string
   transferNote?: string
-  status: 'pending_activation' | 'activated'
+  verifiedByWebhook?: boolean
+  expiresAt?: string
+  status: OrderStatus
 }
 
 export function ActivatePage() {
@@ -63,14 +67,10 @@ export function ActivatePage() {
     return (params.get('orderId') || '').trim()
   }, [])
 
-  const [currentUser, setCurrentUser] = useState<User | null | undefined>(
-    undefined
-  )
+  const [, setCurrentUser] = useState<User | null | undefined>(undefined)
   const [order, setOrder] = useState<OrderRecord | null>(null)
   const [loadingOrder, setLoadingOrder] = useState(true)
-  const [isActivating, setIsActivating] = useState(false)
-  const [activatedSuccess, setActivatedSuccess] = useState(false)
-  const [expiresDateText, setExpiresDateText] = useState<string>('')
+  const [isChecking, setIsChecking] = useState(false)
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -80,107 +80,70 @@ export function ActivatePage() {
   }, [])
 
   useEffect(() => {
-    let cancelled = false
+    if (!orderId) {
+      setLoadingOrder(false)
+      return
+    }
 
-    async function fetchOrder() {
-      if (!orderId) {
-        setLoadingOrder(false)
-        return
-      }
-      setLoadingOrder(true)
-      try {
-        const orderSnap = await getDoc(doc(db, 'orders', orderId))
-        if (!cancelled && orderSnap.exists()) {
-          const data = orderSnap.data() as OrderRecord
-          setOrder(data)
-          if (data.status === 'activated') {
-            setActivatedSuccess(true)
-          }
+    setLoadingOrder(true)
+    const orderRef = doc(db, 'orders', orderId)
+
+    const unsubscribe = onSnapshot(
+      orderRef,
+      (snap) => {
+        if (snap.exists()) {
+          setOrder(snap.data() as OrderRecord)
+        } else {
+          setOrder(null)
         }
-      } catch (error) {
-        console.error('Lỗi tải đơn hàng:', error)
-      } finally {
-        if (!cancelled) setLoadingOrder(false)
+        setLoadingOrder(false)
+      },
+      (error) => {
+        console.error('Lỗi lắng nghe trạng thái đơn hàng:', error)
+        setLoadingOrder(false)
       }
-    }
+    )
 
-    fetchOrder()
-    return () => {
-      cancelled = true
-    }
+    return () => unsubscribe()
   }, [orderId])
 
-  const handleActivatePlan = useCallback(async () => {
-    if (!order) {
-      toast.error('Không tìm thấy thông tin đơn hàng để kích hoạt.')
-      return
-    }
+  const isActivated =
+    order?.status === 'activated' || order?.status === 'paid'
 
-    const activeUid = currentUser?.uid || order.uid
-    if (!activeUid) {
-      toast.error('Vui lòng đăng nhập tài khoản để kích hoạt gói.')
-      navigate({ to: '/sign-in' as any })
-      return
-    }
+  const expiresDateText = useMemo(() => {
+    if (!order?.expiresAt) return ''
+    const parsed = new Date(order.expiresAt)
+    return Number.isNaN(parsed.getTime())
+      ? ''
+      : parsed.toLocaleDateString('vi-VN')
+  }, [order?.expiresAt])
 
-    setIsActivating(true)
+  const handleManualRefresh = async () => {
+    if (!orderId) return
+    setIsChecking(true)
     try {
-      const now = new Date()
-      const durationDays = order.billingCycle === 'yearly' ? 365 : 30
-      const expiresAtDate = new Date(
-        now.getTime() + durationDays * 24 * 60 * 60 * 1000
-      )
-      const formattedExpire = expiresAtDate.toLocaleDateString('vi-VN')
-
-      // 1. Cập nhật trạng thái đơn hàng
-      await updateDoc(doc(db, 'orders', order.orderCode), {
-        status: 'activated',
-        activatedAt: serverTimestamp(),
-        expiresAt: expiresAtDate.toISOString(),
-      })
-
-      // 2. Cập nhật gói cước & hạn mức vào hồ sơ người dùng trên Firestore
-      await setDoc(
-        doc(db, 'users', activeUid),
-        {
-          subscription: {
-            planId: order.planId,
-            planName: order.planName,
-            billingCycle: order.billingCycle,
-            addonId: order.addonId || null,
-            addonName: order.addonName || null,
-            storageQuotaGb: order.totalStorageGb,
-            bandwidthQuotaGb: order.totalBandwidthGb,
-            aiCreditsMonthly: order.totalCreditsMonthly,
-            aiCreditsRemaining: order.totalCreditsMonthly,
-            lastOrderCode: order.orderCode,
-            status: 'active',
-            activatedAt: now.toISOString(),
-            expiresAt: expiresAtDate.toISOString(),
-            updatedAt: serverTimestamp(),
-          },
-        },
-        { merge: true }
-      )
-
-      setOrder((prev) => (prev ? { ...prev, status: 'activated' } : prev))
-      setExpiresDateText(formattedExpire)
-      setActivatedSuccess(true)
-      toast.success(`Đã kích hoạt thành công ${order.planName}!`)
+      const snap = await getDoc(doc(db, 'orders', orderId))
+      if (snap.exists()) {
+        const data = snap.data() as OrderRecord
+        setOrder(data)
+        if (data.status === 'activated' || data.status === 'paid') {
+          toast.success('Hệ thống đã xác nhận thanh toán và kích hoạt gói!')
+        } else {
+          toast.info('Đơn hàng vẫn đang chờ thông báo đẩy từ ngân hàng.')
+        }
+      } else {
+        toast.error('Không tìm thấy đơn hàng.')
+      }
     } catch (error: any) {
-      console.error('Lỗi kích hoạt gói:', error)
-      toast.error(
-        error?.message || 'Không thể kích hoạt gói lúc này. Vui lòng thử lại.'
-      )
+      toast.error(error?.message || 'Không thể kiểm tra trạng thái lúc này.')
     } finally {
-      setIsActivating(false)
+      setIsChecking(false)
     }
-  }, [currentUser?.uid, navigate, order])
+  }
 
   return (
     <div className='min-h-svh bg-background px-4 py-8 sm:px-6 lg:px-8'>
       <div className='mx-auto max-w-4xl space-y-6'>
-        {/* Thanh điều hướng */}
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <Button
             type='button'
@@ -207,20 +170,19 @@ export function ActivatePage() {
           </div>
         </div>
 
-        {/* Nội dung chính */}
         <Card className='border border-purple-600/30 bg-card dark:border-purple-400/30'>
           <CardHeader className='space-y-2'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <CardTitle className='flex items-center gap-2 text-2xl font-bold'>
-                {activatedSuccess ? (
+                {isActivated ? (
                   <CheckCircle2 className='size-6 text-purple-600' />
                 ) : (
-                  <Sparkles className='size-6 text-purple-600' />
+                  <Clock className='size-6 text-purple-600' />
                 )}
                 <span>
-                  {activatedSuccess
-                    ? 'Kích hoạt gói dịch vụ thành công'
-                    : 'Kích hoạt gói dịch vụ sinhHAI'}
+                  {isActivated
+                    ? 'Gói dịch vụ đã được kích hoạt'
+                    : 'Đang chờ xác nhận thanh toán tự động'}
                 </span>
               </CardTitle>
               {orderId && (
@@ -233,9 +195,9 @@ export function ActivatePage() {
               )}
             </div>
             <CardDescription>
-              {activatedSuccess
-                ? 'Quyền lợi AI, dung lượng Kho lưu trữ Firebase Storage và hạn mức sử dụng đã được cập nhật vào tài khoản của bạn.'
-                : 'Xác nhận hoàn tất thanh toán để kích hoạt gói cước và mở khóa quyền lợi trên toàn bộ hệ sinh thái sinhHAI.'}
+              {isActivated
+                ? 'Webhook đã xác nhận thanh toán. Quyền lợi AI, Firebase Storage và hạn mức sử dụng đã sẵn sàng.'
+                : 'Hệ thống đang lắng nghe thông báo đẩy giao dịch khớp mã đơn và số tiền. Vui lòng không tự kích hoạt thủ công ở trình duyệt.'}
             </CardDescription>
           </CardHeader>
 
@@ -248,10 +210,10 @@ export function ActivatePage() {
             ) : !order ? (
               <div className='space-y-3 rounded-xl border border-purple-600/25 bg-muted/30 p-5 text-sm'>
                 <div className='font-semibold'>
-                  Chưa tìm thấy mã đơn hàng để kích hoạt
+                  Chưa tìm thấy mã đơn hàng để theo dõi
                 </div>
                 <p className='text-muted-foreground'>
-                  Vui lòng chọn gói tại trang bảng giá và hoàn tất bước thanh toán để nhận mã đơn hàng kích hoạt.
+                  Vui lòng chọn gói tại bảng giá và tạo đơn tại trang thanh toán.
                 </p>
               </div>
             ) : (
@@ -263,6 +225,11 @@ export function ActivatePage() {
                     {order.addonName && (
                       <div className='text-xs text-purple-700 dark:text-purple-300'>
                         + {order.addonName}
+                      </div>
+                    )}
+                    {order.transferNote && (
+                      <div className='text-xs font-mono text-muted-foreground'>
+                        Nội dung: {order.transferNote}
                       </div>
                     )}
                   </div>
@@ -305,16 +272,15 @@ export function ActivatePage() {
                       <span>Trạng thái gói</span>
                     </div>
                     <div className='mt-1 text-lg font-bold text-purple-700 dark:text-purple-300'>
-                      {activatedSuccess ? 'Đã kích hoạt' : 'Chờ kích hoạt'}
+                      {isActivated ? 'Đã kích hoạt' : 'Chờ webhook'}
                     </div>
                   </div>
                 </div>
 
-                {activatedSuccess && expiresDateText && (
+                {isActivated && expiresDateText && (
                   <div className='rounded-xl border border-purple-600/30 bg-muted/40 p-3.5 text-xs text-muted-foreground'>
                     Gói dịch vụ có hiệu lực đến ngày{' '}
                     <strong className='text-foreground'>{expiresDateText}</strong>.
-                    Hạn mức quota được làm mới theo chu kỳ tháng; phần quota chưa sử dụng hết cuối tháng sẽ kết thúc cùng kỳ.
                   </div>
                 )}
               </>
@@ -325,7 +291,7 @@ export function ActivatePage() {
             <div className='flex items-start gap-2 text-xs text-muted-foreground'>
               <ShieldCheck className='mt-0.5 size-4 shrink-0 text-purple-600' />
               <span>
-                Nếu bạn chuyển khoản chưa khớp nội dung hoặc cần hỗ trợ đối soát, hãy giữ lại mã đơn hàng để được hỗ trợ nhanh nhất.
+                Nếu bạn đã chuyển khoản đúng nội dung nhưng sau vài phút chưa đổi trạng thái, hãy giữ mã đơn hàng để đối soát.
               </span>
             </div>
           </CardContent>
@@ -341,23 +307,23 @@ export function ActivatePage() {
               <ArrowRight className='size-4' />
             </Button>
 
-            {order && !activatedSuccess && (
+            {order && !isActivated && (
               <Button
                 type='button'
                 variant='outline'
-                disabled={isActivating}
-                onClick={handleActivatePlan}
+                disabled={isChecking}
+                onClick={handleManualRefresh}
                 className={UNIFIED_BUTTON_CLASS}
               >
-                {isActivating ? (
+                {isChecking ? (
                   <>
                     <Loader2 className='size-4 animate-spin' />
-                    <span>Đang kích hoạt gói...</span>
+                    <span>Đang kiểm tra...</span>
                   </>
                 ) : (
                   <>
-                    <span>Xác nhận & Kích hoạt gói ngay</span>
-                    <CheckCircle2 className='size-4' />
+                    <RefreshCw className='size-4' />
+                    <span>Kiểm tra lại trạng thái</span>
                   </>
                 )}
               </Button>
