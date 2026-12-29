@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
+import { onAuthStateChanged, type User } from 'firebase/auth'
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,6 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
+import { auth } from '@/firebase'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -29,6 +31,8 @@ import {
   getPlanTotalVnd,
 } from './data/plans'
 
+const ADMIN_EMAILS = ['thaisinhtran82@gmail.com']
+
 const UNIFIED_BUTTON_CLASS =
   'w-full gap-2 border-purple-600/40 bg-background text-foreground transition-all duration-200 hover:border-purple-600 hover:bg-purple-600 hover:text-white dark:border-purple-400/40 dark:hover:border-purple-500 dark:hover:bg-purple-600 dark:hover:text-white'
 
@@ -37,6 +41,18 @@ export function PricingPage() {
   const [cycle, setCycle] = useState<BillingCycle>('monthly')
   const [selectedPlanId, setSelectedPlanId] = useState<PlanId>('pro')
   const [selectedAddonId, setSelectedAddonId] = useState<string>('none')
+  const [currentUser, setCurrentUser] = useState<User | null>(null)
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user)
+    })
+    return () => unsubscribe()
+  }, [])
+
+  const isAdmin =
+    Boolean(currentUser?.email) &&
+    ADMIN_EMAILS.includes((currentUser?.email || '').toLowerCase())
 
   const handleSelectPlan = (planId: PlanId) => {
     setSelectedPlanId(planId)
@@ -67,10 +83,28 @@ export function PricingPage() {
             <span>Về trang chủ sinhHAI</span>
           </Button>
 
-          <Badge variant='secondary' className='gap-1.5 px-3 py-1 text-xs'>
-            <ShieldCheck className='size-3.5 text-purple-600' />
-            <span>Áp dụng cho toàn bộ hệ sinh thái sinhHAI</span>
-          </Badge>
+          <div className='flex flex-wrap items-center gap-2'>
+            {isAdmin && (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                onClick={() => navigate({ to: '/admin/orders' as any })}
+                className={cn(
+                  'w-auto gap-1.5 border-purple-600/40 bg-background text-foreground transition-all duration-200',
+                  'hover:border-purple-600 hover:bg-purple-600 hover:text-white'
+                )}
+              >
+                <ShieldCheck className='size-4 text-purple-600' />
+                <span>Quản trị đơn hàng</span>
+              </Button>
+            )}
+
+            <Badge variant='secondary' className='gap-1.5 px-3 py-1 text-xs'>
+              <ShieldCheck className='size-3.5 text-purple-600' />
+              <span>Áp dụng cho toàn bộ hệ sinh thái sinhHAI</span>
+            </Badge>
+          </div>
         </div>
 
         <div className='mx-auto max-w-2xl space-y-3 text-center'>
