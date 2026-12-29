@@ -45,12 +45,14 @@ const UNIFIED_BUTTON_CLASS =
 
 type PaymentMethod = 'bank_qr' | 'card_wallet'
 
-// Thông tin tài khoản nhận thanh toán (anh có thể thay số tài khoản & ngân hàng thực tế tại đây)
+// Thông tin tài khoản nhận thanh toán thực tế
 const BANK_CONFIG = {
-  bankCode: 'MB',
-  bankName: 'Ngân hàng Quân Đội (MB Bank)',
-  accountNumber: '0909000888',
+  bankCode: '', // Điền mã VietQR chuẩn (vd: 'MB', 'ICB', 'VCB') nếu dùng ảnh VietQR động
+  bankName: 'Ngân hàng nhận VietQR / Napas 247',
+  accountNumber: '0879058900',
   accountHolder: 'TRAN THIEU LONG',
+  // Đặt file QR chụp từ app ngân hàng vào public/images/sinhhai-qr.png
+  staticQrImageUrl: '/images/sinhhai-qr.png',
 }
 
 function generateOrderCode(): string {
@@ -61,7 +63,6 @@ function generateOrderCode(): string {
 export function CheckoutPage() {
   const navigate = useNavigate()
 
-  // Đọc tham số từ URL (?plan=...&cycle=...&addon=...)
   const initialParams = useMemo(() => {
     if (typeof window === 'undefined') {
       return { plan: 'pro' as PlanId, cycle: 'monthly' as BillingCycle, addon: '' }
@@ -126,6 +127,9 @@ export function CheckoutPage() {
   const transferNote = `${orderCode} ${selectedPlan.id.toUpperCase()}`
 
   const qrImageUrl = useMemo(() => {
+    if (!BANK_CONFIG.bankCode) {
+      return BANK_CONFIG.staticQrImageUrl
+    }
     const encodedNote = encodeURIComponent(transferNote)
     const encodedName = encodeURIComponent(BANK_CONFIG.accountHolder)
     return `https://img.vietqr.io/image/${BANK_CONFIG.bankCode}-${BANK_CONFIG.accountNumber}-compact2.png?amount=${grandTotal}&addInfo=${encodedNote}&accountName=${encodedName}`
@@ -142,7 +146,7 @@ export function CheckoutPage() {
     }
   }
 
-  const handleConfirmPayment = async () => {
+  const handleCreatePendingOrder = async () => {
     if (!currentUser) {
       toast.error('Vui lòng đăng nhập tài khoản sinhHAI trước khi thanh toán.')
       navigate({ to: '/sign-in' as any })
@@ -157,32 +161,41 @@ export function CheckoutPage() {
     setIsSubmitting(true)
     try {
       const orderRef = doc(db, 'orders', orderCode)
-      await setDoc(orderRef, {
-        orderCode,
-        uid: currentUser.uid,
-        customerName: fullName.trim(),
-        customerEmail: email.trim(),
-        customerPhone: phone.trim(),
-        planId: selectedPlan.id,
-        planName: selectedPlan.name,
-        billingCycle: cycle,
-        addonId: selectedAddon?.id || null,
-        addonName: selectedAddon?.name || null,
-        planAmountVnd: planTotal,
-        addonAmountVnd: addonTotal,
-        totalAmountVnd: grandTotal,
-        totalStorageGb,
-        totalBandwidthGb:
-          selectedPlan.bandwidthGb +
-          (selectedAddon ? selectedAddon.extraBandwidthGb : 0),
-        totalCreditsMonthly,
-        paymentMethod,
-        transferNote,
-        status: 'pending_activation',
-        createdAt: serverTimestamp(),
-      })
+      await setDoc(
+        orderRef,
+        {
+          orderCode,
+          uid: currentUser.uid,
+          customerName: fullName.trim(),
+          customerEmail: email.trim(),
+          customerPhone: phone.trim(),
+          planId: selectedPlan.id,
+          planName: selectedPlan.name,
+          billingCycle: cycle,
+          addonId: selectedAddon?.id || null,
+          addonName: selectedAddon?.name || null,
+          planAmountVnd: planTotal,
+          addonAmountVnd: addonTotal,
+          totalAmountVnd: grandTotal,
+          totalStorageGb,
+          totalBandwidthGb:
+            selectedPlan.bandwidthGb +
+            (selectedAddon ? selectedAddon.extraBandwidthGb : 0),
+          totalCreditsMonthly,
+          paymentMethod,
+          bankAccount: BANK_CONFIG.accountNumber,
+          bankAccountHolder: BANK_CONFIG.accountHolder,
+          transferNote,
+          // Chỉ webhook/server mới được đổi sang 'paid' / 'activated'
+          status: 'awaiting_webhook',
+          verifiedByWebhook: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      )
 
-      toast.success('Đã ghi nhận thanh toán! Đang chuyển sang bước kích hoạt gói...')
+      toast.success('Đã tạo đơn chờ đối soát. Hệ thống sẽ kích hoạt sau khi nhận báo có.')
       navigate({
         to: '/activate' as any,
         search: {
@@ -202,7 +215,6 @@ export function CheckoutPage() {
   return (
     <div className='min-h-svh bg-background px-4 py-8 sm:px-6 lg:px-8'>
       <div className='mx-auto max-w-6xl space-y-6'>
-        {/* Thanh điều hướng đồng bộ */}
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <Button
             type='button'
@@ -225,26 +237,22 @@ export function CheckoutPage() {
               2. Thanh toán
             </Badge>
             <span>→</span>
-            <span>3. Kích hoạt</span>
+            <span>3. Chờ xác nhận & kích hoạt</span>
           </div>
         </div>
 
-        {/* Tiêu đề trang */}
         <div className='space-y-1'>
           <h1 className='text-2xl font-bold tracking-tight sm:text-3xl'>
             Thanh toán gói dịch vụ{' '}
             <span className='text-purple-600 dark:text-purple-400'>sinhHAI</span>
           </h1>
           <p className='text-sm text-muted-foreground'>
-            Kiểm tra thông tin gói đăng ký, hoàn tất thanh toán và chuyển ngay sang bước kích hoạt tài khoản.
+            Quét mã QR hoặc chuyển khoản đúng nội dung. Tài khoản chỉ được kích hoạt sau khi hệ thống nhận thông báo thanh toán thành công.
           </p>
         </div>
 
-        {/* Bố cục 2 cột: Cột trái thông tin & phương thức - Cột phải tóm tắt đơn hàng */}
         <div className='grid gap-6 lg:grid-cols-12'>
-          {/* Cột trái: 7 phần */}
           <div className='space-y-6 lg:col-span-7'>
-            {/* Khung 1: Thông tin tài khoản nhận gói */}
             <Card className='border border-purple-600/30 bg-card dark:border-purple-400/30'>
               <CardHeader>
                 <CardTitle className='flex items-center gap-2 text-lg'>
@@ -307,7 +315,6 @@ export function CheckoutPage() {
               </CardContent>
             </Card>
 
-            {/* Khung 2: Phương thức thanh toán */}
             <Card className='border border-purple-600/30 bg-card dark:border-purple-400/30'>
               <CardHeader>
                 <CardTitle className='flex items-center gap-2 text-lg'>
@@ -315,7 +322,7 @@ export function CheckoutPage() {
                   <span>Phương thức thanh toán</span>
                 </CardTitle>
                 <CardDescription>
-                  Chọn hình thức thanh toán thuận tiện nhất cho bạn.
+                  Quét mã QR hoặc chuyển khoản thủ công kèm đúng mã đơn để webhook tự đối soát.
                 </CardDescription>
               </CardHeader>
               <CardContent className='space-y-4'>
@@ -361,7 +368,6 @@ export function CheckoutPage() {
                   </Button>
                 </div>
 
-                {/* Chi tiết chuyển khoản & mã QR */}
                 <div className='rounded-xl border border-purple-600/30 bg-muted/30 p-4'>
                   <div className='grid items-center gap-4 sm:grid-cols-12'>
                     {paymentMethod === 'bank_qr' && (
@@ -374,7 +380,7 @@ export function CheckoutPage() {
                           />
                         </div>
                         <span className='mt-2 text-center text-xs text-muted-foreground'>
-                          Mở ứng dụng ngân hàng quét mã để điền sẵn số tiền
+                          Quét QR và nhập đúng số tiền {formatVnd(grandTotal)}
                         </span>
                       </div>
                     )}
@@ -390,10 +396,10 @@ export function CheckoutPage() {
                       <div className='flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2'>
                         <div>
                           <div className='text-xs text-muted-foreground'>
-                            Ngân hàng thụ hưởng
+                            Chủ tài khoản thụ hưởng
                           </div>
                           <div className='font-semibold'>
-                            {BANK_CONFIG.bankName}
+                            {BANK_CONFIG.accountHolder}
                           </div>
                         </div>
                       </div>
@@ -401,7 +407,7 @@ export function CheckoutPage() {
                       <div className='flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2'>
                         <div>
                           <div className='text-xs text-muted-foreground'>
-                            Số tài khoản
+                            Số tài khoản ({BANK_CONFIG.bankName})
                           </div>
                           <div className='font-mono font-bold'>
                             {BANK_CONFIG.accountNumber}
@@ -456,7 +462,6 @@ export function CheckoutPage() {
             </Card>
           </div>
 
-          {/* Cột phải: 5 phần - Tóm tắt đơn hàng */}
           <div className='lg:col-span-5'>
             <Card className='sticky top-6 border border-purple-600/30 bg-card dark:border-purple-400/30'>
               <CardHeader>
@@ -475,7 +480,6 @@ export function CheckoutPage() {
               </CardHeader>
 
               <CardContent className='space-y-4'>
-                {/* Đổi nhanh chu kỳ Tháng / Năm */}
                 <div className='grid grid-cols-2 gap-2'>
                   <Button
                     type='button'
@@ -507,7 +511,6 @@ export function CheckoutPage() {
 
                 <Separator />
 
-                {/* Chi tiết gói chính */}
                 <div className='space-y-2 text-sm'>
                   <div className='flex items-start justify-between gap-2'>
                     <div>
@@ -534,10 +537,9 @@ export function CheckoutPage() {
                   )}
                 </div>
 
-                {/* Tổng quyền lợi nhận được */}
                 <div className='space-y-1.5 rounded-xl border border-purple-600/25 bg-muted/40 p-3.5 text-xs'>
                   <div className='font-semibold text-foreground'>
-                    Quyền lợi kích hoạt cho tài khoản:
+                    Quyền lợi sau khi xác nhận thanh toán:
                   </div>
                   <div className='flex justify-between text-muted-foreground'>
                     <span>Hạn mức AI mỗi tháng:</span>
@@ -559,7 +561,6 @@ export function CheckoutPage() {
 
                 <Separator />
 
-                {/* Tổng tiền */}
                 <div className='flex items-baseline justify-between'>
                   <span className='text-base font-semibold'>Tổng thanh toán</span>
                   <span className='text-2xl font-extrabold text-purple-700 dark:text-purple-300'>
@@ -570,7 +571,7 @@ export function CheckoutPage() {
                 <div className='flex items-start gap-2 text-xs text-muted-foreground'>
                   <ShieldCheck className='mt-0.5 size-4 shrink-0 text-purple-600' />
                   <span>
-                    Quota được reset mới vào đầu mỗi chu kỳ tháng. Phần quota chưa dùng hết cuối tháng sẽ kết thúc cùng kỳ.
+                    Hệ thống tự động kích hoạt khi webhook xác nhận biến động số dư khớp mã đơn và số tiền.
                   </span>
                 </div>
               </CardContent>
@@ -580,17 +581,17 @@ export function CheckoutPage() {
                   type='button'
                   variant='outline'
                   disabled={isSubmitting}
-                  onClick={handleConfirmPayment}
+                  onClick={handleCreatePendingOrder}
                   className={UNIFIED_BUTTON_CLASS}
                 >
                   {isSubmitting ? (
                     <>
                       <Loader2 className='size-4 animate-spin' />
-                      <span>Đang tạo đơn & chuyển kích hoạt...</span>
+                      <span>Đang lưu đơn chờ đối soát...</span>
                     </>
                   ) : (
                     <>
-                      <span>Xác nhận thanh toán & Kích hoạt ngay</span>
+                      <span>Đã chuyển khoản — Chờ xác nhận kích hoạt</span>
                       <ArrowRight className='size-4' />
                     </>
                   )}
